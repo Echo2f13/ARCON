@@ -1,0 +1,3 @@
+FROM ./model/arcon-steps.gguf
+TEMPLATE "{{ .Prompt }}"
+PARAMETER temperature 0

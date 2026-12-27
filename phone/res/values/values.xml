@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="hands">So that you can say \"location on\", \"close Chrome\", \"go back\", \"lock my phone\" or \"press Search\". ARCON looks at the screen only while it does what you just asked for. It never looks into banking, payment and password apps, and never types passwords. Some banking apps do not open while this is on: then switch it off here for that time.</string>
+  <string name="hands_short">Switches and presses things when you ask</string>
+  <color name="night">#050d1e</color>
+  <style name="Clear" parent="@android:style/Theme.Material.NoActionBar">
+    <item name="android:windowIsTranslucent">true</item>
+    <item name="android:windowBackground">@android:color/transparent</item>
+    <item name="android:colorBackgroundCacheHint">@null</item>
+    <item name="android:windowAnimationStyle">@null</item>
+    <item name="android:backgroundDimEnabled">false</item>
+    <item name="android:windowContentOverlay">@null</item>
+    <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+    <item name="android:statusBarColor">@android:color/transparent</item>
+    <item name="android:navigationBarColor">@android:color/transparent</item>
+    <item name="android:enforceNavigationBarContrast">false</item>
+    <item name="android:enforceStatusBarContrast">false</item>
+    <item name="android:windowLayoutInDisplayCutoutMode">always</item>
+    <item name="android:colorAccent">#3aa8ff</item>
+  </style>
+</resources>

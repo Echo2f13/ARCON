@@ -1,0 +1,12 @@
+{
+  "name": "arcon",
+  "productName": "ARCON",
+  "version": "1.0.0",
+  "description": "ARCON on the PC: the orb on the screen, with its tasks around it",
+  "main": "main.js",
+  "private": true,
+  "devDependencies": {
+    "@fontsource-variable/saira": "^6.0.0",
+    "electron": "45.8.2"
+  }
+}

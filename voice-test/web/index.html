@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ARCON</title>
+<link rel="icon" href="arcon.ico">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#05080d">
+<style>
+  :root { color-scheme: dark; --bg: #05080d; --panel: #0b121a; --text: #e4edf5; --soft: #93a5b5; --line: #203040; --edge: #5b7186; --blue: #3aa8ff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; background: var(--bg); color: var(--text); font: 16px/1.5 "Segoe UI", system-ui, sans-serif;
+    display: grid; grid-template: auto minmax(0, 5fr) minmax(0, 4fr) auto / minmax(0, 1fr); }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; }
+  h1 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: .3em; }
+  #status { color: var(--soft); flex: 1; }
+  .stage { display: grid; place-items: center; container-type: size; position: relative; }
+  #gauges { position: absolute; inset: 0 16px auto; margin: 0; display: flex; flex-wrap: wrap; gap: 8px 20px; font-size: 13px; color: var(--soft); }
+  #gauges div { width: 96px; }
+  #gauges dt, #gauges dd { display: inline; margin: 0; }
+  #gauges dd { float: right; color: var(--text); font-variant-numeric: tabular-nums; }
+  #gauges i { display: block; height: 3px; margin-top: 4px; border-radius: 2px; background: linear-gradient(var(--blue) 0 0) 0 / var(--v) 100% no-repeat var(--line); }
+  #gauges .high i { background-image: linear-gradient(#ffb454 0 0); }
+  #orb { width: min(100cqw, 100cqh); aspect-ratio: 1; }
+  #log { overflow-y: auto; border-top: 1px solid var(--line); padding: 16px; scrollbar-color: var(--line) transparent; }
+  #log p { margin: 0 auto 12px; max-width: 680px; overflow-wrap: anywhere; white-space: pre-wrap; }
+  #log b { display: block; font-size: 13px; font-weight: 600; color: var(--soft); }
+  #log .arcon b { color: var(--blue); }
+  #log a { color: var(--blue); }
+  #empty { color: var(--soft); }
+  form, .controls { width: 100%; max-width: 712px; margin: 0 auto; padding: 0 16px; display: flex; gap: 8px; }
+  form { padding-top: 12px; }
+  .controls { flex-wrap: wrap; align-items: center; padding-block: 12px 16px; }
+  button, select, input { font: inherit; min-height: 44px; border-radius: 8px; border: 1px solid var(--edge); padding: 0 14px; background: var(--panel); color: var(--text); }
+  button { cursor: pointer; white-space: nowrap; }
+  button:hover:not(:disabled) { border-color: var(--text); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.main { background: var(--blue); border-color: var(--blue); color: #04121f; font-weight: 600; min-width: 96px; }
+  #text { flex: 1; min-width: 0; }
+  #text::placeholder { color: var(--soft); }
+  select { max-width: 180px; }
+  :focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+  [hidden] { display: none !important; }
+  #delay { margin-left: auto; color: var(--soft); font-size: 14px; font-variant-numeric: tabular-nums; }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--edge); border-radius: 12px; padding: 20px; width: min(420px, calc(100vw - 32px)); }
+  dialog::backdrop { background: rgb(0 0 0 / .6); }
+  dialog h2 { margin: 0 0 16px; font-size: 18px; }
+  dialog .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+  @media (min-width: 900px) {
+    body { grid-template: auto minmax(0, 1fr) auto auto / minmax(0, 1fr) minmax(0, 1fr); }
+    header { grid-column: 1 / -1; }
+    .stage { grid-row: 2 / 5; }
+    #log { border-top: 0; border-left: 1px solid var(--line); }
+    #form, .controls { border-left: 1px solid var(--line); max-width: none; }
+  }
+</style>
+</head>
+<body>
+  <header>
+    <h1>ARCON</h1>
+    <span id="status" role="status">Not connected</span>
+    <button id="more" type="button">Settings</button>
+  </header>
+  <div class="stage">
+    <dl id="gauges" aria-label="This PC" hidden></dl>
+    <canvas id="orb" aria-hidden="true"></canvas>
+  </div>
+  <div id="log" role="log" aria-label="Conversation" tabindex="0"><p id="empty">Press Talk and speak, or type below.</p></div>
+  <form id="form">
+    <input id="text" type="text" aria-label="Message to ARCON" placeholder="Type a message" autocomplete="off" maxlength="4000">
+    <button id="send" type="submit">Send</button>
+  </form>
+  <div class="controls">
+    <button id="talk" class="main" type="button">Talk</button>
+    <button id="mute" type="button" aria-pressed="false" hidden>Mute mic</button>
+    <button id="sound" type="button" aria-pressed="true">Voice on</button>
+    <span id="delay"></span>
+  </div>
+  <dialog id="settings" aria-labelledby="settings-title">
+    <h2 id="settings-title">Settings</h2>
+    <div class="row"><label for="voice">Voice</label> <select id="voice"></select></div>
+    <div class="row"><label for="byname">Only answer when I say its name</label> <input id="byname" type="checkbox" style="accent-color: #3aa7ff; width: 20px; height: 20px"></div>
+    <div class="row"><label for="onlyme" id="onlyme-text">Only answer my voice</label> <input id="onlyme" type="checkbox" style="accent-color: #3aa7ff; width: 20px; height: 20px" disabled></div>
+    <div class="row" id="notify-row" hidden><label for="notify" id="notify-text">Reminders as notifications</label> <input id="notify" type="checkbox" style="accent-color: #3aa7ff; width: 20px; height: 20px"></div>
+    <div class="row" id="install-row" hidden><span>ARCON as an app</span> <button id="install" type="button">Add to home screen</button></div>
+    <div class="row"><span>Conversation shown here</span> <button id="clear" type="button">Clear</button></div>
+    <div class="row"><span id="stop-text">ARCON keeps running when you close this window.</span> <button id="stop" type="button">Stop ARCON</button></div>
+    <form method="dialog" style="padding: 8px 0 0; justify-content: end"><button class="main">Done</button></form>
+  </dialog>
+  <audio id="speaker" autoplay></audio>
+  <script type="module" src="orb.js"></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+.venv/
+.env
+brain/node_modules/
+brain/state/
+ollama/
+web/orb.js
+logs/
+__pycache__/

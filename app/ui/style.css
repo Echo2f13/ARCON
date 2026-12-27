@@ -1,0 +1,75 @@
+@font-face{font-family:Saira;src:url(saira.woff2) format("woff2-variations");font-weight:100 900}
+:root{color-scheme:dark;--ice:#dcefff;--blue:#3aa8ff;--amber:#ffb454}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0;background:transparent;overflow:hidden}
+body{color:#fff;font:16px/1.45 Saira,"Segoe UI",system-ui,sans-serif;user-select:none;cursor:default}
+button{font:inherit;color:inherit;cursor:pointer}
+:focus-visible{outline:2px solid #fff;outline-offset:2px}
+#shade,#light,.lab,#cap,.key{position:absolute;left:0;top:0}
+#shade{width:1000px;height:1000px;margin:-500px 0 0 -500px;will-change:transform,opacity;pointer-events:none;
+  background:radial-gradient(closest-side,rgb(5 14 34/.9),rgb(5 14 34/.88) 10%,rgb(5 14 34/.8) 20%,rgb(5 14 34/.67) 30%,rgb(5 14 34/.51) 40%,rgb(5 14 34/.35) 50%,rgb(5 14 34/.21) 60%,rgb(5 14 34/.105) 70%,rgb(5 14 34/.04) 80%,rgb(5 14 34/.008) 90%,transparent)}
+#light{pointer-events:none}
+
+/* words */
+.lab{max-width:210px;width:max-content;padding:2px 6px;border-radius:18px;background:rgb(5 13 30/.8);box-shadow:0 0 18px 13px rgb(5 13 30/.8);font-size:15px;line-height:1.3;text-wrap:balance;pointer-events:none}
+.lab b{display:block;font-weight:600}
+.lab span{color:#c5dff3;font-size:14px}
+.lab ul{list-style:none;margin:3px 0 0;padding:0;font-size:14px;color:#a3bfd6}
+.lab.wait b,.lab.wait span{color:#c3cfdb;font-weight:500}
+.lab.bad span{color:#ffb3a8}
+.lab.ask span{color:var(--amber)}
+#cap{width:max-content;max-width:min(520px,86vw);padding:2px 10px;border-radius:26px;background:rgb(5 13 30/.74);box-shadow:0 0 26px 20px rgb(5 13 30/.74);text-align:center;font-size:24px;line-height:1.3;text-wrap:balance}
+#cap.small{font-size:17px}
+#cap.side{max-width:320px;font-size:18px;text-align:left;border-radius:20px;background:rgb(5 13 30/.86);box-shadow:0 0 24px 18px rgb(5 13 30/.86)}
+#cap p{margin:0}
+.w{animation:word .25s}
+@keyframes word{from{opacity:0}}
+.yn{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;margin:12px 0 4px}
+.side .yn{justify-content:flex-start}
+.yn button{min-height:44px;padding:0 18px;border-radius:22px;border:1.5px solid var(--amber);background:rgb(5 11 20/.55);font-size:16px;font-weight:500;white-space:nowrap}
+.yn button:first-child{background:var(--amber);color:#241400}
+.yn.calm button{border-color:rgb(220 239 255/.7)}
+.yn.calm button:first-child{background:var(--ice);color:#0a1a2a}
+.yn.plain button:first-child{background:none;color:#fff}
+.yn button:hover{filter:brightness(1.15)}
+
+/* the buttons around the orb */
+.key{width:104px;display:grid;justify-items:center;gap:5px;border:0;background:none;font-size:14px;padding:0}
+.key b{font-weight:500;padding:1px 9px;border-radius:11px;background:rgb(6 16 34/.86);white-space:nowrap}
+.key i{order:2;width:52px;height:52px;border-radius:50%;display:grid;place-items:center;background:rgb(6 16 34/.88);border:1.5px solid rgb(120 200 255/.75)}
+.key:hover i{background:#12365c}
+.key[aria-pressed=true] i{background:var(--ice);border-color:var(--ice)}
+.key[aria-pressed=true] svg{stroke:#0a1a2a}
+svg{width:24px;height:24px;fill:none;stroke:#fff;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+
+/* a panel on its own nerve */
+.panel{position:absolute;right:4%;top:7%;width:min(480px,50%);max-height:82%;display:flex;flex-direction:column;gap:14px;border-radius:26px;background:rgb(6 14 30/.9);padding:22px 26px;font-size:17px;line-height:1.5;animation:in .45s cubic-bezier(.2,.8,.2,1)}
+@keyframes in{from{opacity:0;translate:0 10px}}
+.panel header{display:flex;align-items:center;gap:12px;flex:none}
+.panel h2{flex:1;margin:0;font-size:22px;font-weight:600;line-height:1.2;text-wrap:balance}
+.x{width:44px;height:44px;margin:-8px -12px -8px 0;border:0;border-radius:50%;background:none;display:grid;place-items:center;flex:none}
+.x:hover{background:#12365c}
+.text{overflow-y:auto;display:grid;gap:10px;align-content:start;scrollbar-color:#4b6380 transparent;user-select:text;cursor:auto}
+.text p{margin:0;overflow-wrap:anywhere;white-space:pre-line}
+.text a{color:#8fd0ff}
+.panel>.yn{margin:2px 0 0;justify-content:flex-start;flex:none}
+.talk{flex:1 1 auto;min-height:120px}
+.talk b{display:block;font-size:14px;font-weight:600;color:#9fc4e2}
+.talk .you{justify-self:end;max-width:86%;background:rgb(58 168 255/.2);border-radius:18px 18px 4px 18px;padding:9px 15px}
+.field{display:flex;gap:8px;align-items:center;flex:none;width:min(460px,80vw);padding:6px 6px 6px 20px;border-radius:30px;background:rgb(6 14 30/.92);border:1.5px solid rgb(120 200 255/.8);margin:0}
+.panel .field{width:100%}
+.field input{flex:1;font:inherit;font-size:18px;color:#fff;background:none;border:0;outline:0;min-height:44px;user-select:text;cursor:text}
+.field input::placeholder{color:#b6c9da}
+.field button{width:44px;height:44px;border-radius:50%;border:0;background:var(--blue);display:grid;place-items:center}
+.field button svg{stroke:#03131f}
+.set{display:grid;gap:4px;overflow-y:auto;scrollbar-color:#4b6380 transparent;padding-right:6px}
+.set label{display:flex;justify-content:space-between;align-items:center;gap:16px;min-height:44px}
+.set small{color:#b6c9da;font-size:15px}
+.set input[type=checkbox]{appearance:none;width:50px;height:28px;margin:0;border-radius:14px;background:#4a5a6e;position:relative;cursor:pointer;flex:none}
+.set input[type=checkbox]::after{content:"";position:absolute;left:3px;top:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:translate .2s}
+.set input:checked{background:var(--blue)}
+.set input:checked::after{translate:22px 0}
+.set input:disabled{opacity:.45;cursor:default}
+.set input[type=range]{width:44%;accent-color:var(--blue)}
+.set select,.set .chord{font:inherit;font-size:16px;color:#fff;background:#1d2b40;border:1px solid #5a728f;border-radius:10px;min-height:38px;padding:5px 12px}
+@media (prefers-reduced-motion:reduce){.w,.panel{animation:none}}

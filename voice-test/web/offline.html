@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#05080d">
+<title>ARCON</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; min-height: 100dvh; display: grid; place-content: center; gap: 12px; padding: 24px; box-sizing: border-box;
+    background: #05080d; color: #e4edf5; font: 16px/1.5 system-ui, sans-serif; }
+  h1 { margin: 0; font-size: 20px; }
+  p, ul { margin: 0; max-width: 34ch; }
+  ul { padding-left: 20px; }
+  button { font: inherit; font-weight: 600; min-height: 48px; margin-top: 12px; border: 0; border-radius: 8px; background: #3aa8ff; color: #04121f; }
+</style>
+</head>
+<body>
+  <h1>I can't reach ARCON</h1>
+  <p>Please check these two things:</p>
+  <ul>
+    <li>Tailscale is switched on.</li>
+    <li>This phone has internet.</li>
+  </ul>
+  <p>If both are fine, the home server may be off or starting.</p>
+  <button type="button" onclick="location.reload()">Try again</button>
+</body>
+</html>

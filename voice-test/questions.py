@@ -1,0 +1,73 @@
+"""The questions of ARCON's practice interviews, with what a good answer has in it: (area, topic, question, what belongs in the answer).
+
+They are written down here, so nothing from the user's notes is needed to ask or to judge them.
+"""
+
+BANK = [
+    # -- about you
+    ("hr", "tell me about yourself", "Tell me about yourself, in about ninety seconds.", "who they are and their field now; two concrete pieces of work with a result; why this role is the logical next step; under two minutes, no life story"),
+    ("hr", "strengths", "What is your greatest strength, and where did it show?", "one strength that matters for the job; a real situation; what came of it"),
+    ("hr", "weaknesses", "What is a real weakness of yours, and what are you doing about it?", "a true weakness that does not rule them out; what they do about it; how it has improved; no disguised strength"),
+    ("hr", "why should we hire you", "Why should we hire you, and not somebody with two years of experience?", "matches two needs of the job with proof from own work; learns fast with an example; confident without running others down"),
+    ("hr", "salary", "What salary do you expect?", "a range based on the market and the role, or asks for their range first; stays open; does not apologise"),
+    ("hr", "conflict", "Tell me about a time you disagreed with somebody in a team. What happened?", "situation, own task, action and result; listened to the other side; a calm solution; what they learned"),
+    ("hr", "failure", "Tell me about something you built that failed. What did you do then?", "a real failure they own; the cause; what they changed; what they do differently today"),
+    ("hr", "deadline", "Describe a situation in which you had too much to do and too little time.", "how they set priorities; whom they told; what they left out on purpose; the result"),
+    ("hr", "why this company", "Why do you want to work for us?", "something specific about the company or product; how it fits their own work and goals; more than money or location"),
+    ("hr", "five years", "Where do you see yourself in five years?", "growth in skill and responsibility that fits this role; realistic; interest in staying"),
+    ("hr", "questions for us", "Do you have any questions for me?", "asks two or three real questions, about the team, the work of the first months, or how success is measured; does not begin with salary or leave"),
+    ("hr", "gap", "You are a fresher. How will you become useful quickly?", "what they can do from day one; how they learn a new code base; asks for feedback early; an example of learning something fast"),
+    # -- projects
+    ("project", "walk me through a project", "Pick the project you are proudest of, and walk me through it: the problem, what you built, and what came of it.", "the problem and for whom; how it is built in simple words; their own part; a number or result; one hard decision"),
+    ("project", "hardest bug", "What was the hardest bug in one of your projects, and how did you find it?", "the symptom; how they narrowed it down step by step; the cause; the fix and how they made sure it stays fixed"),
+    ("project", "technology choice", "Choose one technology from a project of yours, and defend it against an alternative.", "the requirement; why it fits; what the alternative does better; when they would choose the other one"),
+    ("project", "scale", "One of your projects suddenly has a hundred times more users. What breaks first, and what do you do?", "names the first bottleneck with a reason; measures before changing; caching, queues, database indexes or more machines; cost"),
+    ("project", "do it again", "If you built your last project again, what would you do differently?", "an honest weak point; what they learned; a concrete better design"),
+    # -- generative AI
+    ("ai", "large language models", "In simple words, how does a large language model produce an answer?", "trained to predict the next token on lots of text; attention over the prompt; produces one token after another from probabilities; temperature or sampling; no database of facts, so it can be wrong"),
+    ("ai", "tokenization", "What is a token, and why does tokenization matter for cost and quality?", "pieces of words; byte pair encoding or similar; limits and price count tokens; other languages, numbers and code split badly"),
+    ("ai", "embeddings", "What is an embedding, and how do you use one for search?", "a vector that holds meaning; similar meaning lies close; cosine similarity; index in a vector database; same model for question and documents"),
+    ("ai", "self-attention", "Explain self-attention to somebody who knows basic maths.", "every token looks at all others; query, key and value; scores by dot product, scaled, softmax; weighted sum of values; several heads see different relations"),
+    ("ai", "transformer", "Why did transformers replace recurrent networks for language?", "parallel training; long range dependencies; attention instead of a hidden state; positional encoding is needed; cost grows with the square of the length"),
+    ("ai", "rag", "What is retrieval augmented generation, and what goes wrong in practice?", "chunk, embed, retrieve, put into the prompt, answer with sources; fresh and private knowledge without training; bad chunks, wrong retrieval, reranking; evaluate retrieval and answer apart"),
+    ("ai", "rag or fine-tuning", "When would you fine-tune a model, and when would you use retrieval?", "retrieval for facts that change or must be cited; fine-tuning for style, format or a narrow task; cost and data; both can be combined; try prompting first"),
+    ("ai", "lora", "What does LoRA do, and why is it cheap?", "freezes the big weights; trains two small low rank matrices; few parameters and little memory; can be merged or swapped; QLoRA quantises the base"),
+    ("ai", "hallucination", "Why do language models hallucinate, and how do you reduce it?", "they predict likely text, not truth; missing or old knowledge; retrieval with sources, let it say I don't know, lower temperature, checks on the output, evaluation"),
+    ("ai", "evaluation of llms", "How do you find out whether your chatbot has become better after a change?", "a fixed set of real questions with expected answers; metrics for retrieval and for answers; a model as judge checked by people; watch cost and speed; A/B test"),
+    ("ai", "prompt injection", "What is prompt injection, and how do you defend an agent against it?", "text in data that acts as instructions; treat outside text as data; least rights for tools; confirm risky actions; no secrets in the prompt; filters alone are not enough"),
+    ("ai", "agents", "What is an AI agent, and when is a plain workflow the better choice?", "a model that chooses tools in a loop toward a goal; workflow if the steps are known; agents cost more and fail in new ways; limits, logs and tests"),
+    ("ai", "quantization", "What is quantization, and what do you lose with it?", "fewer bits per weight; less memory and faster; small loss of quality that grows below four bits; good for local models"),
+    # -- machine learning
+    ("ml", "bias and variance", "Explain the trade-off between bias and variance.", "bias: too simple, wrong in the same way, underfitting; variance: follows the noise, overfitting; test error has both; more data or regularisation against variance"),
+    ("ml", "overfitting", "How do you notice overfitting, and what do you do about it?", "training good and validation bad; more data, simpler model, regularisation, dropout, early stopping, cross-validation; check for leakage"),
+    ("ml", "precision and recall", "Explain precision and recall, and give a case where each one matters more.", "precision: how many of the flagged are right; recall: how many of the real ones are found; spam wants precision, illness wants recall; F1 or the curve; threshold"),
+    ("ml", "imbalanced data", "Only one percent of your data are fraud. Why is accuracy misleading, and what do you do?", "always saying no is 99 percent accurate; precision, recall, PR curve; class weights, resampling only on the training part; threshold by cost"),
+    ("ml", "logistic regression", "Why is logistic regression used for classification although it is called regression?", "linear model of the log odds; sigmoid gives a probability; threshold makes a class; log loss; easy to explain, linear border"),
+    ("ml", "random forest or boosting", "What is the difference between a random forest and gradient boosting?", "forest: many deep trees in parallel on random samples, averages, lowers variance; boosting: small trees one after another that fix errors, lowers bias; boosting needs tuning and can overfit"),
+    ("ml", "svm", "What does a support vector machine look for, and what is the kernel trick?", "the border with the widest margin; support vectors decide it; kernel compares as if in more dimensions without computing them; C balances margin and errors; scale the data"),
+    ("ml", "tf-idf", "What does TF-IDF measure, and when is it still better than embeddings?", "often in this text, rare in all texts; sparse vectors; exact words, names and codes, little data, fast and explainable; no meaning or synonyms"),
+    ("ml", "cross-validation", "What is cross-validation, and when must you not shuffle?", "train and test on k parts in turn; stable estimate; time series need order; groups of the same person stay together; fit scaling inside the folds"),
+    ("ml", "gradient descent", "What happens if the learning rate is too high or too low?", "steps against the gradient; too high jumps or diverges; too low is slow or gets stuck; schedules, Adam; watch the loss curve"),
+    ("ml", "data leakage", "What is data leakage? Give an example.", "the model sees at training what it won't have later; scaling or selecting before the split, future values, duplicates in both parts; results look too good; split first, pipelines"),
+    ("ml", "vanishing gradients", "What are vanishing gradients, and what helps?", "gradients shrink through many layers, early layers stop learning; ReLU, residual connections, normalisation, good initialisation, LSTM gates"),
+    ("ml", "cnn", "Why are convolutional networks good for images?", "small filters shared over the image; few weights; find edges then shapes; position does not matter much; pooling"),
+    # -- coding and computer science
+    ("coding", "hash map", "How does a hash map work, and when does it become slow?", "hash of the key gives the bucket; constant time on average; collisions by chaining or probing; resize; worst case linear; keys must not change"),
+    ("coding", "array or linked list", "When would you use a linked list and not an array?", "array: index in constant time, close in memory; insert in the middle is linear; list: insert at a known node is constant, no index; in practice arrays mostly win"),
+    ("coding", "binary search", "Explain binary search, and name two mistakes people make with it.", "sorted data; halve the range; log n; off by one in the bounds, endless loop, wrong middle, unsorted input; also on an answer range"),
+    ("coding", "sliding window", "What is the sliding window technique, and for which problems do you use it?", "a range with two ends moves over an array or text; update instead of recount; linear time; longest or shortest part with a condition; when to shrink"),
+    ("coding", "bfs or dfs", "When do you use breadth first search, and when depth first?", "breadth: queue, shortest path without weights, level by level; depth: stack or recursion, cycles, all paths, topological order; both visit nodes plus edges; memory; mark visited"),
+    ("coding", "dynamic programming", "How do you recognise a dynamic programming problem?", "overlapping subproblems and optimal substructure; define the state, the transition and the base; memo or table; an example like coins or stairs; less space"),
+    ("coding", "complexity", "Your code sorts a list and then loops through it once. What is the time complexity, and why?", "n log n, the sort dominates; the loop adds n; space depends on the sort; constants are dropped"),
+    ("coding", "list or tuple", "In Python, what is the difference between a list and a tuple, and why does it matter?", "list can change, tuple cannot; tuple can be a dictionary key if its parts can; shows intent; a little less memory"),
+    ("coding", "generators", "What is a generator in Python, and when does it help?", "yield; makes values one at a time; little memory for large or endless data; can be used up only once; pipelines"),
+    ("coding", "decorators", "What does a decorator do in Python? Give a use.", "takes a function and returns a new one around it; logging, timing, caching, login checks; functools wraps; runs at definition"),
+    ("coding", "gil", "What is Python's global interpreter lock, and how do you still use all processor cores?", "one thread runs Python code at a time; threads or async for waiting; processes or native code for computing; free threaded builds exist"),
+    ("coding", "process or thread", "What is the difference between a process and a thread?", "own memory versus shared; threads are lighter; races and locks; a crash of a process stays alone; communication"),
+    ("coding", "sql joins", "Explain an inner join and a left join, with an example.", "inner: only matching rows; left: all of the left with nulls; customers without orders; a condition in where can turn left into inner; indexes on keys"),
+    ("coding", "database index", "What does a database index do, and why not index every column?", "sorted structure like a B-tree; finds rows without reading all; writes get slower, space; order in combined indexes; look at the query plan"),
+    ("coding", "rest api", "What makes a good REST API?", "resources as nouns; the right methods and status codes; same result when repeated for put and delete; paging, versions, errors with a body; login; stateless"),
+    ("coding", "oop", "Explain inheritance and composition, and say which one you prefer.", "is a versus has a; inheritance binds tightly; composition is easier to change and test; an example; interfaces"),
+    ("coding", "git", "You committed a mistake to the main branch and pushed it. What do you do?", "revert makes a new commit and is safe for others; no force push on shared branches; tell the team; protect the branch, reviews and tests"),
+]
+AREAS = {"hr": "about you", "project": "your projects", "ai": "generative AI", "ml": "machine learning", "coding": "coding"}
