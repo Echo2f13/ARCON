@@ -77,7 +77,7 @@ async def ask(said: str) -> tuple[dict, float, float]:
     """(the step, how sure, seconds). On the processor, so that it takes nothing from ARCON's own model on the graphics card."""
     began = time.monotonic()
     async with httpx.AsyncClient(timeout=httpx.Timeout(15, connect=1)) as web:
-        reply = await web.post(f"{lookup.OLLAMA}/api/generate", json={"model": MODEL, "raw": True, "stream": False, "logprobs": True, "keep_alive": "30m",
+        reply = await web.post(f"{lookup.OLLAMA}/api/generate", json={"model": MODEL, "raw": True, "stream": False, "logprobs": True, "keep_alive": "5m",
                                "options": {"temperature": 0, "num_predict": 70, "num_ctx": 512, "num_gpu": 0, "num_thread": 4}, "prompt": f"Said: {said}\nStep:"})
     reply.raise_for_status()
     answer = reply.json()

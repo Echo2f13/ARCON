@@ -105,7 +105,9 @@ class Glance(Skill):
             return clock(now)
         if want["do"] == "date":
             return f"It's {now:%A}, {now.day} {now:%B}."
-        return weather(want["do"], want.get("when", ""), await lookup.weather(self._home()), now) or "I can't get the weather just now."
+        forecast = await lookup.weather(self._home())
+        said, sorry = weather(want["do"], want.get("when", ""), forecast, now), lookup.not_found(forecast)
+        return f"{sorry} {said}".strip() or "I can't get the weather just now."
 
     async def _do(self, want: dict, turns: Turns) -> tuple[str, str]:
         return await self.answer(want), ""

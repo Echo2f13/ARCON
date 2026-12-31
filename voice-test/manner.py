@@ -7,13 +7,12 @@ The user can change it: "call me boss", "stop calling me sir", "be serious", "yo
 import json
 import random
 import re
-import time
 from datetime import datetime
-from pathlib import Path
 
+import vault
 from skills import Skill, Turns, bare
 
-STATE = Path(__file__).parent / "brain" / "state" / "manner.json"
+STATE = vault.STATE / "manner.json"
 AGAIN = 3 * 3600  # seconds after which a new call is greeted with the time of day again
 
 # -- what the user wants ---------------------------------------------------------------------------
@@ -36,8 +35,14 @@ def title() -> str:
     return _state().get("title", "sir")
 
 
+def humour() -> int:
+    """0 none, 1 a little, 2 as usual, 3 more."""
+    kept = _state()
+    return kept.get("humour", 2) if kept.get("jokes", True) else 0
+
+
 def jokes() -> bool:
-    return _state().get("jokes", True)
+    return humour() > 0
 
 
 def for_brain() -> str:
@@ -47,6 +52,8 @@ def for_brain() -> str:
         notes.append(f'The user wants to be called "{name}", never "sir"' if name else 'The user does not want to be called "sir" or anything like it')
     if not jokes():
         notes.append("The user wants no jokes or witty remarks at the moment")
+    elif (level := humour()) != 2:
+        notes.append("The user wants less humour: a dry remark only now and then, in about one of ten answers" if level == 1 else "The user wants more humour: a dry remark in about every third answer, still never about anything sad, urgent, health or money")
     return ". ".join(notes)
 
 
@@ -161,6 +168,8 @@ CALL = re.compile(rf"(?:from now on )?(?:you (?:can|may|should|must) )?(?:always
 CALL_NOT = re.compile(rf"(?:from now on )?(?:stop|quit|don't|do not|no need to|you don't have to|no more) ?(?:call(?:ing)?|address(?:ing)?|saying)? ?(?:me )?(?:as )?(?:{NAMES})(?: anymore| any more| from now on)*", re.I)
 SERIOUS = re.compile(r"(?:be (?:more )?serious|no (?:more )?(?:jokes|humou?r)|stop (?:joking|being (?:funny|sarcastic|witty))|(?:don't|do not) (?:joke|be (?:funny|sarcastic))|cut the (?:jokes|sarcasm|humou?r)|(?:turn|switch) (?:off )?(?:the |your )?humou?r(?: off| down)?)(?: anymore| from now on| with me)*", re.I)
 FUNNY = re.compile(r"(?:be (?:more )?(?:funny|funnier|sarcastic|witty)|you (?:can|may) (?:joke|be funny)(?: again)?|(?:turn|switch) (?:on )?(?:the |your )?humou?r(?: back)?(?: on| up)?|(?:lighten|loosen) up)(?: again| a bit| a little)*", re.I)
+MORE = re.compile(r"(?:(?:a (?:bit|little) )?more humou?r|be (?:a (?:bit|little) )?(?:funnier|wittier)|(?:turn|crank) up (?:the |your )?humou?r)(?: please)?", re.I)
+LESS = re.compile(r"(?:(?:a (?:bit|little) )?less humou?r|fewer jokes|not so (?:funny|witty|many jokes)|(?:turn|tone) down (?:the |your )?(?:humou?r|jokes))(?: please)?", re.I)
 
 
 class Manner(Skill):
@@ -168,7 +177,7 @@ class Manner(Skill):
         request = bare(text)
         if m := CALL.fullmatch(request):
             return {"do": "call", "name": m["name"].lower()}
-        for pattern, do in ((CALL_NOT, "nothing"), (SERIOUS, "serious"), (FUNNY, "funny")):
+        for pattern, do in ((CALL_NOT, "nothing"), (LESS, "less"), (MORE, "more"), (SERIOUS, "serious"), (FUNNY, "funny")):
             if pattern.fullmatch(request):
                 return {"do": do}
         return None
@@ -181,6 +190,11 @@ class Manner(Skill):
         if do == "nothing":
             _keep(title="")
             return "As you wish. I'll drop it.", ""
-        _keep(jokes=do == "funny")
+        if do in ("more", "less"):
+            level = min(max(humour() + (1 if do == "more" else -1), 0), 3)
+            same = level == humour()
+            _keep(jokes=level > 0, humour=level or 1)
+            return ["Very well. No remarks at all.", "A little less, then.", "Back to my usual self.", "That is as funny as I get." if same else "More it is. I accept no liability."][level], ""
+        _keep(jokes=do == "funny", humour=2)
         name = f", {title()}" if title() else ""
         return (f"I'll keep a straight face{name}." if do == "serious" else f"Finally{name}. I had been saving some up."), ""

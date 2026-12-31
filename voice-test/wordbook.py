@@ -12,6 +12,7 @@ from functools import lru_cache
 
 from loguru import logger
 
+import pagefile
 import vault
 from skills import Skill, Turns, bare, shape
 
@@ -26,6 +27,9 @@ EVERYDAY = re.compile(r"\b(?:i|you|he|she|it|we|they|me|my|your|that|this|the|a|
 
 class Book:
     def __init__(self):
+        self.read()
+
+    def read(self):
         try:
             kept = json.loads(STATE.read_text("utf-8"))
         except (OSError, ValueError):
@@ -36,7 +40,7 @@ class Book:
 
     def save(self):
         STATE.parent.mkdir(parents=True, exist_ok=True)
-        STATE.write_text(json.dumps({"words": self.words, "swaps": self.swaps}, ensure_ascii=False), "utf-8")
+        pagefile.write(STATE, json.dumps({"words": self.words, "swaps": self.swaps}, ensure_ascii=False))
         self._made = None
 
     def learn(self, word: str):
@@ -63,6 +67,7 @@ class Book:
 
 
 book = Book()
+pagefile.card("Wordbook", ("learn", "swap", "forget"), "learns names and words it should listen for", undo=False)
 
 
 @lru_cache(1)

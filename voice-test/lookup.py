@@ -14,10 +14,13 @@ import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from functools import cache
+from pathlib import Path
 from zoneinfo import ZoneInfo, available_timezones
 
 import httpx
 from loguru import logger
+
+import label
 
 from followup import believable
 
@@ -249,10 +252,12 @@ def keep_private(text: str):
     if words := [_plain(w) for w in text.split() if not TITLE.fullmatch(w)]:
         _private.append(words)
         del _private[:-30]
+        label.book.mark(text)  # for the relay, and after a restart
 
 
 def without_private(text: str) -> str:
     """The same text without what is private, also if ARCON was interrupted while it read that, or only a part of it is there."""
+    text = label.book.cut(text, spoken=True)
     if not _private:
         return text
     found = [m for m in re.finditer(r"\S+", text) if not TITLE.fullmatch(m[0])]
@@ -338,12 +343,13 @@ async def _ask_cloud(messages: list[dict], patience: float, tokens: int, shape, 
     return reply.json()["choices"][0]["message"]["content"]
 
 
+gaming = False  # card.py: the model gives its memory back quickly
 _slow_until = 0.0  # the PC's model took too long, for example while a game uses the graphics card
 
 
 def busy() -> bool:
     """Whether the PC's model is too slow at the moment. The home server also looks at the PC itself: see far.py."""
-    return time.monotonic() < _slow_until
+    return gaming or time.monotonic() < _slow_until
 
 
 async def ask_local(messages: list[dict], patience: float, tokens: int, shape="json", only_talk: bool = False) -> str:
@@ -356,7 +362,7 @@ async def ask_local(messages: list[dict], patience: float, tokens: int, shape="j
     backup = only_talk and bool(CLOUD) and patience <= 5  # more patience means that the model may have to be loaded first
     if backup:
         if busy():
-            return await ask_cloud(messages, 6, tokens, shape)
+            return await ask_cloud(messages, 3.5, tokens, shape)
         patience = min(patience, 2)
     try:
         reply = await web().post(
@@ -366,7 +372,7 @@ async def ask_local(messages: list[dict], patience: float, tokens: int, shape="j
                 "model": LOCAL_MODEL,
                 "stream": False,
                 "think": False,
-                "keep_alive": "30m",
+                "keep_alive": "1m" if gaming else "30m",
                 # Always the same num_ctx, also as the backup brain, or Ollama loads the model twice.
                 "options": {"num_ctx": 32768, "temperature": 0, "num_predict": tokens},
                 "messages": messages,
@@ -381,7 +387,7 @@ async def ask_local(messages: list[dict], patience: float, tokens: int, shape="j
         if isinstance(e, httpx.ReadTimeout):
             logger.info("The PC's model is busy, asking the cloud for a minute")
             _slow_until = time.monotonic() + 60
-        return await ask_cloud(messages, max(patience, 6), tokens, shape)
+        return await ask_cloud(messages, 3.5 if backup else max(patience, 6), tokens, shape)
     reply.raise_for_status()
     return reply.json()["message"]["content"]
 
@@ -578,11 +584,49 @@ async def _on_the_map(town: str) -> dict | None:
 async def rain_ahead(city: str) -> list[tuple[datetime, int]]:
     """The chance of rain for the next hours, by the clock of that place."""
     await weather(city)  # finds the place, and fails quietly
-    if not (place := _places.get(city.strip().lower())):
+    if not (place := _places.get(city.strip().lower()) or _places.get(_town().lower())):
         return []
     spot = {"latitude": place["latitude"], "longitude": place["longitude"], "timezone": "auto", "hourly": "precipitation_probability", "forecast_days": 2}
     hourly = (await web().get("https://api.open-meteo.com/v1/forecast", params=spot)).raise_for_status().json()["hourly"]
     return [(datetime.fromisoformat(t), chance or 0) for t, chance in zip(hourly["time"], hourly["precipitation_probability"], strict=False)]
+
+
+home: Callable[[], str] = lambda: ""  # the user's town as they said it; the server sets it
+_unknown: dict[str, float] = {}  # places that no map knows, and when that was found out
+TOWN = Path(os.environ.get("ARCON_TOWN") or Path(__file__).resolve().parent / "brain" / "state" / "town.json")  # the last home that was found
+NOT_FOUND = "No place called"
+
+
+def _keep_town(city: str):
+    try:
+        if _town() != city:
+            TOWN.write_text(json.dumps({"town": city}), "utf-8")
+    except OSError as e:
+        logger.debug(f"Could not keep the town: {e!r}")
+
+
+def _town() -> str:
+    try:
+        return json.loads(TOWN.read_text("utf-8"))["town"]
+    except (OSError, ValueError, KeyError):
+        return ""
+
+
+async def _instead(city: str) -> str:
+    """The weather of the last home that was found, if this was meant to be their home. It always says that the place was not found."""
+    sorry = f'{NOT_FOUND} "{city.strip()}" was found on the map.'
+    town = _town()
+    if city.strip().lower() != home().strip().lower() or not town or town.lower() in _unknown or town.lower() == city.strip().lower():
+        return f"{sorry} Tell the user, and ask which bigger town is near it."
+    there = await weather(town)
+    return there and f"{there}\n{sorry} This is the weather of {town}. Say so."
+
+
+def not_found(forecast: str) -> str:
+    """What to say aloud about a place that was not found, or ""."""
+    if not (m := re.search(rf'{NOT_FOUND} "([^"]*)" was found on the map\.(?: This is the weather of (.+)\. Say so)?', forecast)):
+        return ""
+    return f"I can't find {m[1]} on the map, so this is for {m[2]}." if m[2] else f"I can't find a place called {m[1]}. Which bigger town is near it?"
 
 
 async def weather(city: str) -> str:
@@ -590,6 +634,8 @@ async def weather(city: str) -> str:
     key = city.strip().lower()
     if key in _forecasts and time.monotonic() - _forecasts[key][0] < 600:
         return _forecasts[key][1]
+    if key in _unknown and time.monotonic() - _unknown[key] < 3600:
+        return await _instead(city)
     try:
         if key not in _places:
             town = STATES.get(re.sub(r",.*", "", key).strip(), city)
@@ -599,7 +645,12 @@ async def weather(city: str) -> str:
             if same:
                 _places[key] = max(same, key=lambda p: p.get("population") or 0)
             else:  # the map knows more spellings
-                _places[key] = await _on_the_map(town) or found[0]
+                spot = await _on_the_map(town) or next(iter(found), None)
+                if not spot:
+                    _unknown[key] = time.monotonic()
+                    logger.info(f"There is no place called {city!r} on the map")
+                    return await _instead(city)
+                _places[key] = spot
             if re.sub(r",.*", "", key).strip() in STATES:
                 _places[key] = _places[key] | {"name": f"{city.strip()} ({_places[key]['name']})"}
         place = _places[key]
@@ -635,6 +686,8 @@ async def weather(city: str) -> str:
             f"Sun today: up at {days['sunrise'][0][-5:]}, down at {days['sunset'][0][-5:]}, UV index up to {days['uv_index_max'][0]:.0f}. Tomorrow up at {days['sunrise'][1][-5:]}, down at {days['sunset'][1][-5:]}.",
         ]
         _forecasts[key] = time.monotonic(), "\n".join(lines)
+        if key == home().strip().lower():
+            _keep_town(city)
         return _forecasts[key][1]
     except Exception as e:
         logger.warning(f"No weather for {city!r}: {e!r}")

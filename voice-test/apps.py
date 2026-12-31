@@ -16,7 +16,7 @@ import subprocess
 import time
 import unicodedata
 import winreg
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import quote_plus
@@ -24,9 +24,11 @@ from urllib.parse import quote_plus
 from loguru import logger
 
 import background
+import runner
 import skills
 from followup import ASKS_BACK, NOT_THIS
 from lookup import ask_local
+from runner import How, Result
 from sounds import closest, sound
 from verdict import last_question, last_request, once_more, verdict
 
@@ -398,16 +400,29 @@ def launch(target: App | Site):
     subprocess.Popen(["explorer.exe", address])
 
 
-def bring_forward(app: App, seconds: float = 20):
-    """Windows sometimes leaves a new window behind the others."""
+def bring_forward(app: App, seconds: float = 20) -> bool:
+    """Windows sometimes leaves a new window behind the others. Whether it came at all."""
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if mine := [window for window in windows() if belongs(window, app)]:
             time.sleep(0.3)
             focus(mine[0].handle)
-            return
+            return True
         time.sleep(0.2)
     logger.info(f"No window of {app.name} after {seconds:.0f} s")
+    return False
+
+
+async def _is_open(change: dict) -> bool | None:
+    """Whether an app has a window now."""
+    app = App(**change["app"])
+    return any(belongs(x, app) for x in await asyncio.to_thread(windows)) == change["now"]
+
+
+runner.card(
+    ability="Apps", does=("open", "close", "end"), can="opens and closes apps and known websites on the PC", limits="cannot see whether a website has loaded",
+    where="pc", risk="final", within=60, look=_is_open,
+)  # fmt: skip
 
 
 # -- requests ------------------------------------------------------------------------------------
@@ -556,6 +571,9 @@ class Apps:
 
     async def act(self, want: dict, turns: list[tuple[str, str]]) -> tuple[str, str]:
         """Do what hands.py read: (what to say, a note for the brain)."""
+        return await runner.run("Apps", want["do"], lambda: self._do(want), lambda: self.asked)
+
+    async def _do(self, want: dict) -> tuple[str, str]:
         do, names, self._asked, self._whole = want["do"], want.get("names", []), None, want["do"] == "end"
         if do == "windows":
             return await self._windows(names), ""
@@ -577,14 +595,15 @@ class Apps:
                 missing.append(name)
         if not names:
             return "Which app do you mean?", ""
-        say = await self._act(actions) if actions else ""
+        done = await self._each(actions) if actions else Result("", how=How.NOT_DONE)
+        say = done.say
         if unsure and not self._asked:
             self._asked = (do if do != "end" else "close", unsure[0], "")
             options = [target.name for target in unsure[0]]
             say = f"{say} " + (f"Did you mean {options[0]}?" if len(options) == 1 else f"Which one: {', '.join(options[:-1])} or {options[-1]}?")
         elif missing:
             say = f"{say} There is no app or known website called {' or '.join(missing)} on this PC."
-        return say.strip(), ""
+        return Result(say.strip(), how=How.WAITING if self._asked else How.NOT_DONE if missing or unsure else done.how, checked=done.checked)
 
     async def _windows(self, names: list[str]) -> str:
         """Which windows are open, the one in front first."""
@@ -623,26 +642,36 @@ class Apps:
         return bool(ALWAYS.search(text) or (SOMETIMES.search(text) or follows) and names_one(text))
 
     async def _act(self, actions: list[tuple[str, App | Site]], agreed: bool = False) -> str:
-        said = []
+        """The same for a request that was read here."""
+        if not actions:
+            return ""
+        return (await runner.run("Apps", actions[0][0], lambda: self._each(actions, agreed), lambda: self.asked)).say
+
+    async def _each(self, actions: list[tuple[str, App | Site]], agreed: bool = False) -> Result:
+        said, hows = [], []
         for do, target in dict.fromkeys(actions):
             if self._asked:
                 break
             try:
                 step = {"open": self._open, "close": self._close, "end": self._end}[do]
-                said.append(await step(target, agreed))
+                came = await step(target, agreed)
+                said.append(came.say if isinstance(came, Result) else came)
+                hows.append(came.how if isinstance(came, Result) else How.NOT_DONE)
                 if not self._asked:
                     self._done[do, target] = time.monotonic()
                     self._done.pop(("close" if do == "open" else "open", target), None)
             except Exception as e:
                 logger.warning(f"Could not {do} {target.name}: {e!r}")
                 said.append(f"I couldn't {do} {target.name}.")
+                hows.append(How.NOT_DONE)
+        how = How.WAITING if self._asked else next((h for h in (How.NOT_DONE, How.CANNOT_TELL) if h in hows), How.DONE)
         closed = [s.removeprefix("Closed ").rstrip(".") for s in said if s.startswith("Closed ")]
         if len(closed) == len(said) > 1:
-            return f"Closed {', '.join(closed[:-1])} and {closed[-1]}."
+            return Result(f"Closed {', '.join(closed[:-1])} and {closed[-1]}.", how=how)
         opened = [s.removeprefix("Opening ").rstrip(".") for s in said if s.startswith("Opening ")]
         if len(opened) == len(said) > 1:
-            return f"Opening {', '.join(opened[:-1])} and {opened[-1]}."
-        return " ".join(said)
+            return Result(f"Opening {', '.join(opened[:-1])} and {opened[-1]}.", how=how)
+        return Result(" ".join(said), how=how)
 
     async def _open(self, target: App | Site, _agreed: bool) -> str:
         logger.info(f"Opening {target}")
@@ -650,13 +679,24 @@ class Apps:
             if mine := [x for x in await asyncio.to_thread(windows) if belongs(x, target)]:
                 skills.before(f"{target.name} was open already")
                 await asyncio.to_thread(focus, mine[0].handle)
-                return f"Switching to {target.name}."
+                return Result(f"Switching to {target.name}.")
+            runner.about_to(f"window of {target.name}", False, True, app=asdict(target))
         await asyncio.to_thread(launch, target)
         if isinstance(target, App):
-            job = asyncio.create_task(asyncio.to_thread(bring_forward, target))
+            job = asyncio.create_task(self._see_it_open(target))
             self._jobs.add(job)
             job.add_done_callback(self._jobs.discard)
-        return f"Opening {target.name}."
+        return Result(f"Opening {target.name}.", how=How.CANNOT_TELL)  # it takes seconds; nobody waits for that
+
+    @staticmethod
+    async def _see_it_open(target: App):
+        """Look whether it came. If not, the user hears it, because they were told that it is opening."""
+        seen = await asyncio.to_thread(bring_forward, target)
+        if not seen and await asyncio.to_thread(behind, target):
+            return  # it runs without a window, as some do
+        runner.seen_later(How.DONE if seen else How.NOT_DONE)
+        if not seen:
+            await skills.speak_up(f"{target.name} did not open.", must=True)
 
     async def _close(self, target: App | Site, agreed: bool) -> str:
         if isinstance(target, Site):
@@ -681,6 +721,7 @@ class Apps:
                 self._asked = ("close", [target], "")
                 return question
         logger.info(f"Closing {target}")
+        runner.about_to(f"window of {target.name}", True, False, app=asdict(target))
         for window in mine:
             if not user32.PostMessageW(window.handle, 0x10, 0, 0) and ctypes.get_last_error() == 5:
                 return f"Windows doesn't let me close {target.name}."
@@ -691,7 +732,7 @@ class Apps:
                     await asyncio.sleep(1)  # most programs end by themselves now
                     if await asyncio.to_thread(behind, target):
                         return await self._end(target, True)
-                return f"Closed {target.name}."
+                return Result(f"Closed {target.name}.")
         return f"I asked {target.name} to close, but it's still open. It may want to save something first."
 
 
@@ -704,7 +745,7 @@ class Apps:
         left, refused = await asyncio.to_thread(background.end, processes) if processes else (0, False)
         if left:
             return f"Windows doesn't let me end {target.name}. It runs with more rights than I have." if refused else f"{target.name} doesn't want to end."
-        return f"Closed {target.name}, also in the background."
+        return Result(f"Closed {target.name}, also in the background.")
 
 
 def behind(app: App) -> list:

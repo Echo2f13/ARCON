@@ -286,6 +286,8 @@ class Talks(Skill):
             self.question = want
             return f"That deletes what we said {what} from what I keep of our talks, for good: {len(hits)} message{'s' * (len(hits) != 1)}. Should I?"
         gone = await asyncio.to_thread(drop, lambda p: (p.user, p.arcon) in hits, first, last)
+        if any((p.user, p.arcon) in hits for p in await asyncio.to_thread(said, first, last)):
+            return "I couldn't delete all of it. Please ask me once more."
         if words:
             _dropped.append((datetime.now(), stems(words)))
         on_forget()

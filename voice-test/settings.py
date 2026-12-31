@@ -13,6 +13,7 @@ from loguru import logger
 
 import clicking
 import pc
+import runner
 import skills
 import switches
 from reminders import length_words
@@ -60,6 +61,12 @@ def outputs() -> list[tuple[str, str, int]]:
 
     found = AudioUtilities.GetAllDevices(EDataFlow.eRender.value, DEVICE_STATE.ACTIVE.value)
     return [(d.id, d.FriendlyName, d.properties.get(FORM, 0)) for d in found if d and d.FriendlyName]
+
+
+def earphones() -> bool:
+    """Whether the sound goes to headphones or a headset."""
+    now = output_now()
+    return any(id_ == now and (kind in (3, 5) or re.search(r"head(?:phone|set)|ear(?:phone|bud)|airpods|\bbuds\b", name, re.I)) for id_, name, kind in outputs())
 
 
 def output_now() -> str:
@@ -153,6 +160,40 @@ ON_OFF = re.compile(
     r"is (?P<e>.+?) (?:turned |switched )?(?:on|off)|(?:turn|switch|put) (?:on|off) (?P<a>.+)|(?:turn|switch|put) (?P<b>.+) (?:on|off)|(?:enable|disable|activate|deactivate) (?P<c>.+)|(?P<d>.+) (?:on|off)", re.I)
 
 
+def _now(key: str):
+    """How a setting is at the moment."""
+    kind, _, name = key.partition(":")
+    if kind == "switch":
+        return switches.flip(switch, None) if (switch := switches.meant(name)) and switch.direct else None
+    return {"dark": is_dark, "sound": output_now, "power": switches.power_mode, "microphone": microphone, "awake": lambda: awake.on, "screen": lambda: list(switches.dark_after() or []) or None}[kind]()
+
+
+async def _as_said(change: dict) -> bool | None:
+    now = await on_com(_now, change["key"])
+    return None if now is None else True if now == change["now"] else False if now == change["was"] else None
+
+
+async def _as_before(change: dict) -> bool:
+    (kind, _, name), was = change["key"].partition(":"), change["was"]
+    if await _as_said(change) is not True:
+        return False
+    if kind == "switch":
+        await on_com(switches.flip, switches.meant(name), was)
+    elif kind == "power":
+        await on_com(switches.power_mode, next((k for k, (_, said) in switches.MODES.items() if said == was), "balanced"))
+    elif kind == "screen":
+        if was[0] != was[1]:
+            return False  # two different times are the user's own choice; this can only set one
+        await on_com(switches.goes_dark, was[0])
+    else:
+        await on_com({"dark": set_dark, "sound": send_sound_to, "microphone": microphone, "awake": lambda on: awake.start(None) if on else awake.stop()}[kind], was)
+    return await _as_said(change | {"now": was, "was": None}) is True
+
+
+runner.card(ability="Settings", does=("dark", "light", "sound_to", "switch", "power_mode", "screen_after", "mic_off", "mic_on", "stay_awake", "may_sleep"), can="changes Windows settings", limits="switches without a direct way go through the Settings app, which it reads back itself", where="pc", risk="undo", within=30, look=_as_said, undo=_as_before, check=True, failed="I tried, but Windows left it as it was.")
+runner.UNSEEN |= {"Settings screen_off": "Windows does not say whether the screen is dark", "Settings second_screen": "the picture can take seconds to come, and the user sees it"}
+
+
 class Settings(Skill):
     SHAPE = shape(do=str, name=str, minutes=float, change=bool, switch=str)
 
@@ -181,6 +222,7 @@ class Settings(Skill):
             if dark == (do == "dark"):
                 return f"It is {do} already."
             skills.before(f"it was {'dark' if dark else 'light'} mode")
+            runner.about_to("dark", dark, do == "dark")
             set_dark(do == "dark")
             return f"Windows is {do} now."
         if do == "sound_to":
@@ -190,6 +232,8 @@ class Settings(Skill):
         if do == "power_mode":
             mode = next((k for k in switches.MODES if k in name), "performance" if re.search(r"fast|high|full|max|turbo|gam", name) else "efficiency" if re.search(r"sav|quiet|low|eco|long", name) else "balanced" if re.search(r"balanc|normal|middle|medium", name) else "")
             was = switches.power_mode()
+            if mode:
+                runner.about_to("power", was, switches.MODES[mode][1])
             now = switches.power_mode(mode)
             if mode:
                 skills.before(f"the power mode was {was}")
@@ -199,6 +243,7 @@ class Settings(Skill):
             return switches.second_screen(how)
         if do == "screen_after":
             minutes = max(round(want["minutes"]), 0)
+            runner.about_to("screen", list(switches.dark_after() or []) or None, [minutes, minutes])
             switches.goes_dark(minutes)
             return f"The screen goes dark after {length_words(minutes * 60)} now." if minutes else "The screen stays on now, however long you're away."
         if do in ("mic_off", "mic_on"):
@@ -208,6 +253,7 @@ class Settings(Skill):
                 self.question = want
                 return "Then I can't hear you through this PC either, until you turn it on again. Shall I?"
             skills.before(f"the microphone was {'on' if do == 'mic_off' else 'off'}")
+            runner.about_to("microphone", do != "mic_off", do == "mic_off")
             microphone(do == "mic_off")
             return f"Your microphone is {'off' if do == 'mic_off' else 'on'}."
         if do == "screen_off":
@@ -215,10 +261,13 @@ class Settings(Skill):
             return "Screen off. Move the mouse to get it back."
         if do == "stay_awake":
             minutes = max(want["minutes"], 0)
+            runner.about_to("awake", awake.on, True)
             awake.start(minutes * 60 or None)
             return f"The PC stays awake{f' for {length_words(max(round(minutes * 60), 1))}' if minutes else ' until you say it may sleep again'}."
         if do == "may_sleep":
             was = awake.on
+            if was:
+                runner.about_to("awake", True, False)
             awake.stop()
             return "It may go to sleep again." if was else "I wasn't keeping it awake."
         if do == "empty_bin":
@@ -259,6 +308,8 @@ class Settings(Skill):
         was = switches.flip(switch, None) if switch.direct else None
         if on is not None and was == on:
             return f"{switch.name} is {'on' if on else 'off'} already."
+        if switch.direct and on is not None and was is not None:
+            runner.about_to(f"switch:{name}", was, on)
         now = switches.flip(switch, on)
         if now is None:
             return f"I found no switch for {name} on this PC."
@@ -289,5 +340,6 @@ class Settings(Skill):
         if device == now:
             return f"The sound comes out of {short(full)} already."
         skills.before(f"the sound came out of {next((n for i, n, _ in found if i == now), 'something else')}")
+        runner.about_to("sound", now, device)
         send_sound_to(device)
         return f"The sound comes out of {short(full)} now."

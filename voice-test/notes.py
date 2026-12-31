@@ -6,6 +6,8 @@ file under the day they were made. Files are read again each time, so edits by h
 
 import asyncio
 import re
+import time
+from contextlib import suppress
 from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -14,14 +16,17 @@ import httpx
 from loguru import logger
 
 import files
+import pagefile
+import runner
 import skills
 import vault
+from runner import How, NotWritten, Result
 from skills import Skill, Turns, bare, on_com, shape
 from verdict import content
 
 FOLDER = vault.HOME
 NOTES = vault.NOTES
-OWN = {NOTES, vault.REMINDERS, vault.ROUGH, vault.CALENDAR, vault.ROUTINES, vault.COUNTS, vault.PEOPLE}  # pages that are no lists
+OWN = {NOTES, vault.REMINDERS, vault.ROUGH, vault.CALENDAR, vault.ROUTINES, vault.COUNTS, vault.PEOPLE, vault.COMING}  # pages that are no lists
 TODO = "To-do"
 MOST = 10  # how many things are read out before "and 5 more"
 
@@ -75,10 +80,7 @@ def newest_page(after: str) -> tuple[str, str, str] | None:
 
 
 class Notebook:
-    """Reads and changes the files, and can take the last change back."""
-
-    def __init__(self):
-        self._before: dict[Path, str | None] = {}  # the files as they were before the last request
+    """Reads and changes the files."""
 
     def lines(self, name: str) -> list[str]:
         file = FOLDER / f"{name}.md"
@@ -86,26 +88,15 @@ class Notebook:
 
     def write(self, name: str, lines: list[str]):
         file = FOLDER / f"{name}.md"
-        self._before.setdefault(file, file.read_text(encoding="utf-8") if file.exists() else None)
-        vault.write(file, "\n".join(lines).rstrip() + "\n")
-
-    def changed(self) -> str:
-        """What the last request changed: "your Shopping list"."""
-        lists = [f.stem for f in self._before if f.parent == FOLDER]
-        return f"the last change to your {joined(lists)} list{'s' * (len(lists) > 1)}" if lists else "that"
-
-    def undo(self) -> bool:
-        before, self._before = self._before, {}
-        for file, text in before.items():
-            if text is None:
-                file.unlink(missing_ok=True)
-            else:
-                vault.write(file, text)
-        return bool(before)
-
-    def begin(self):
-        """A new request starts: from here on, undo means this one."""
-        self._before = {}
+        was, now = file.read_text(encoding="utf-8") if file.exists() else None, "\n".join(lines).rstrip() + "\n"
+        runner.about_to(str(file), was, now)
+        for _ in range(2):
+            with suppress(OSError):  # on Windows another program may hold it for a moment
+                vault.write(file, now)
+                if file.read_text(encoding="utf-8") == now:
+                    return
+            time.sleep(0.15)
+        raise NotWritten(name)
 
     def open_items(self, name: str) -> list[str]:
         found = (ITEM.match(line) for line in self.lines(name))
@@ -132,6 +123,20 @@ class Notebook:
             lines[place] = f"- [x] {text} (done {datetime.now():%Y-%m-%d})"
         self.write(name, lines)
         return text
+
+    def drop(self, name: str):
+        """Delete a list itself, and look whether it is gone."""
+        file = FOLDER / f"{name}.md"
+        if not file.exists():
+            return
+        runner.about_to(str(file), file.read_text(encoding="utf-8"), None)
+        for _ in range(3):
+            with suppress(OSError):
+                file.unlink(missing_ok=True)
+                if not file.exists():
+                    return
+            time.sleep(0.15)
+        raise NotWritten(name)
 
     def clear(self, name: str):
         self.write(name, [line for line in self.lines(name) if not ITEM.match(line)])
@@ -160,6 +165,12 @@ class Notebook:
             elif (m := NOTE.match(line)) and (day, m["time"], m["text"]) == note:
                 self.write(NOTES, lines[:n] + lines[n + 1 :])
                 return
+
+
+runner.card(
+    ability="Notes", does=("add", "done", "remove", "clear", "note", "forget"), can="keeps lists and notes as pages in Obsidian", limits="asks before it empties or deletes a list",
+    where="here", risk="undo", within=15, private=True, look=pagefile.there, undo=pagefile.back,
+)  # fmt: skip
 
 
 def joined(items: list[str]) -> str:
@@ -225,6 +236,10 @@ LAST = re.compile(r"(?:read|what(?:'s| is| was)|show)(?: me)? (?:my |the )?(?:la
 EMPTY_NOTE = re.compile(r"(?:take|make|write|add|create|start) (?:a |me a )?(?:quick |new )?note|(?:write|note|jot) (?:something|this|that|it) down|(?:write|note|jot) down something", re.I)
 ON_IT = re.compile(rf"(?:did i|have i|did we|have we) (?:already |ever )?(?:add|added|put|write down|written down) (?P<item>.+?)(?: (?:on|to|onto) (?:{LIST}|{TASKS}))?(?: already| yet)?|(?:is|are|do i have) (?P<item2>.+?) (?:already )?on (?:{LIST.replace('<list>', '<list2>')}|{TASKS.replace('<todo>', '<todo2>')})(?: already| yet)?", re.I)
 EXCEPT = re.compile(r"\b(?:except(?: for)?|but not|apart from|besides|other than|everything but|all but)\b", re.I)
+# "Delete my movies list" is the list itself; "delete everything on my movies list" only empties it.
+DROP = re.compile(r"\b(?:delete|remove|get rid of|throw (?:away|out)|trash|erase|scrap|drop)\b[^.?!]{0,70}?\blists?\b", re.I)
+ONLY_WHAT_IS_ON_IT = re.compile(r"\b(?:everything|anything|all|items?|things?|contents?|entries|stuff)\b(?: \w+){0,3} (?:on|from|in|off|of)\b|\b(?:empty|clear|wipe)\b", re.I)
+ALL_LISTS = re.compile(r"\b(?:all|every|each)\b(?: of)?(?: (?:my|the|those|these))? lists?\b", re.I)
 LISTS = re.compile(r"what lists do i have|(?:show|read|name) (?:me )?(?:all )?(?:my |the )lists", re.I)
 UNDO = re.compile(r"undo(?: that| it| the last change)?|(?:take|put) (?:that|it) back(?: on the list)?", re.I)
 
@@ -384,7 +399,32 @@ Examples:
             if say := await self._search(f"{turns[-1][1]} {want['text']}{told}"):
                 self.hide = True  # like the notes themselves
                 return say, ""
-        return await asyncio.to_thread(self._act, want | {"heard": turns[-1][1]})
+        if want["do"] == "undo":
+            return await self._undo(want, turns[-1][1])
+        try:
+            return await asyncio.to_thread(self._act, want | {"heard": turns[-1][1]})
+        except NotWritten as e:
+            what = "your notes" if str(e) == NOTES else "your to-do list" if str(e) == TODO else f"your {str(e).lower()} list"
+            return Result(f"I couldn't write that to {what}. The file didn't take it.", how=How.NOT_DONE)
+
+    async def _undo(self, want: dict, heard: str) -> Result:
+        """Take the last change back, also one from an earlier call. An older one only if they name the list or say "the last"."""
+        spoken = f" {words(heard)} "
+        meant = next((n for n in names() if f" {words(n)} " in spoken), "") or (n if want.get("list") and (n := which(want["list"])) in [*names(), TODO] else "")  # their own words first
+        file = str(FOLDER / f"{meant}.md") if meant else ""
+        named = bool(file or re.search(r"\b(?:last|latest|newest|previous|recent)\b", heard, re.I))
+        number, change = runner.newest("Notes", runner.KEPT if named else 12 * 3600, lambda c: not file or c["key"] == file)
+        if not number or not named and runner.newer_than(number, "Notes"):
+            return Result("There's nothing to undo.", how=How.NOT_DONE)
+        names_ = list(dict.fromkeys(Path(c["key"]).stem for c in change))
+        lists = [n for n in names_ if n != NOTES]
+        what = f"your {joined(lists)} list{'s' * (len(lists) > 1)}" if lists else "your notes"
+        back = await runner.undo_number(number)
+        if back:
+            return Result(f"I took the last change to {what} back.")
+        if back is False:
+            return Result(f"{what[:1].upper()}{what[1:]} changed again since then, so I left everything as it is.", how=How.NOT_DONE)
+        return Result(f"I couldn't put {what} back.", how=How.CANNOT_TELL)
 
     async def _open(self, name: str) -> str:
         """Show a list or the notes in Notepad, or the folder they are in."""
@@ -427,11 +467,9 @@ Examples:
 
     def _act(self, want: dict) -> tuple[str, str]:
         do, book = want["do"], self.book
-        if do in ("add", "done", "remove", "clear", "note", "forget"):
-            book.begin()
         if do == "note":
             book.note(" ".join(want["text"].split()))
-            return "Noted.", ""
+            return Result("Noted.")
         if do in ("last", "forget"):
             notes = book.notes()
             if not notes and do == "last" and (page := newest_page("")):
@@ -456,27 +494,26 @@ Examples:
                 name = " ".join(re.split(r"[:.;]\s| [\u2013\u2014-] ", text)[0].split()[:10])
                 return f"Delete the note \u201c{name}\u201d{f' from {when(day, time)}' if len(text) > 200 else ''}?", ""
             book.drop_note(notes[-1])
-            return "Deleted.", ""
+            return Result("Deleted.")
         if do == "find":
             return "", self._found(want["text"])
-        if do == "undo":
-            what = book.changed()
-            return (f"I took {what} back." if book.undo() else "There's nothing to undo."), ""
         if do == "lists":
             there = names()
             return (f"You have {len(there)} list{'s' * (len(there) != 1)}: {joined(there)}." if there else "You have no lists yet."), ""
         if do == "on_it":
             return self._on_it(want), ""
+        if do == "clear" and not want.get("but"):
+            return self._clear(want)
         name = which(want.get("list", ""))
         title = "to-do list" if name == TODO else f"{name.lower()} list"
         if do == "add":
             new = book.add(name, want["items"])
             if not new:
-                return f"{joined(want['items']).capitalize()} {'is' if len(want['items']) == 1 else 'are'} already on your {title}.", ""
-            return f"Added {joined(new)} to your {title}.", ""
+                return Result(f"{joined(want['items']).capitalize()} {'is' if len(want['items']) == 1 else 'are'} already on your {title}.")
+            return Result(f"Added {joined(new)} to your {title}.")
         there = book.open_items(name)
         if name not in names() or not there:
-            return f"Your {title} is empty.", ""
+            return Result(f"Your {title} is empty.")
         if do == "read":
             count = f"{len(there)} thing{'s' * (len(there) != 1)}"
             return f"{count} on your {title}: {spoken_list(there, want.get('heard', ''))}.", ""
@@ -490,14 +527,40 @@ Examples:
                 return f"Remove {joined(gone)} and keep only {joined(keep)}?", ""
             for item in gone:
                 book.finish(name, item, True)
-            return f"Done. {joined(keep).capitalize()} {'is' if len(keep) == 1 else 'are'} still on your {title}.", ""
-        if do == "clear":
-            if not want.get("yes"):
-                self.question = want
-                return f"Clear all {len(there)} things from your {title}?" if len(there) > 1 else f"Clear your {title}?", ""
-            book.clear(name)
-            return f"Your {title} is empty now.", ""
-        return self._finish(name, title, want["items"], do == "remove"), ""
+            return Result(f"Done. {joined(keep).capitalize()} {'is' if len(keep) == 1 else 'are'} still on your {title}.")
+        return self._finish(name, title, want["items"], do == "remove")
+
+    def _clear(self, want: dict) -> tuple[str, str]:
+        """Empty lists or delete them, one or several, after one question."""
+        book, heard = self.book, want.get("heard", "")
+        if "lists" not in want or not want.get("yes"):
+            want["drop"] = bool(DROP.search(heard)) and not ONLY_WHAT_IS_ON_IT.search(heard)
+            want["lists"] = names() if ALL_LISTS.search(heard) else list(dict.fromkeys(which(n) for n in want.get("lists") or [want.get("list", "")]))
+        chosen, drop = want["lists"], want["drop"]
+        title = lambda n: "to-do" if n == TODO else n.lower()  # noqa: E731
+        those = lambda ns: f"{joined([title(n) for n in ns])} list{'s' * (len(ns) > 1)}"  # noqa: E731
+        there = [n for n in chosen if n in names() and (drop or book.open_items(n))]
+        missing = [n for n in chosen if n not in there]
+        if not there:
+            return (Result(f"You have no {those(missing)}.", how=How.NOT_DONE) if drop and missing else Result("You have no lists." if not chosen else f"Your {those(chosen)} {'are' if len(chosen) > 1 else 'is'} empty."))
+        count = sum(len(book.open_items(n)) for n in there)
+        if not want.get("yes"):
+            self.question = want | {"lists": there}
+            things = f" with {count} thing{'s' * (count != 1)}" if count else ""
+            if drop:
+                return f"{f'There is no {those(missing)}. ' if missing else ''}Delete your {those(there)}{things}?", ""
+            return (f"Clear all {count} things from your {those(there)}?" if count > 1 else f"Clear your {those(there)}?"), ""
+        failed = []
+        for name in there:
+            try:
+                book.drop(name) if drop else book.clear(name)
+            except NotWritten:
+                failed.append(name)
+        good = [n for n in there if n not in failed]
+        parts = [f"I deleted your {those(good)}." if drop else f"Your {those(good)} {'are' if len(good) > 1 else 'is'} empty now."] if good else []
+        if failed:
+            parts.append(f"I couldn't {'delete' if drop else 'empty'} your {those(failed)}. {'They are' if len(failed) > 1 else 'It is'} still there.")
+        return Result(" ".join(parts), how=How.NOT_DONE if failed else How.DONE)
 
     def _on_it(self, want: dict) -> str:
         """Whether something is on a list."""
@@ -507,7 +570,7 @@ Examples:
                 return f"Yes, {hit} is on your {'to-do' if name == TODO else name.lower()} list."
         return f"No, {item} is not on {f'your {want['list'].lower()} list' if want['list'] else 'any of your lists'}."
 
-    def _finish(self, name: str, title: str, items: list[str], remove: bool) -> str:
+    def _finish(self, name: str, title: str, items: list[str], remove: bool) -> Result:
         done, missing = [], []
         for item in items:
             # It may be on another list than the one that was guessed.
@@ -523,7 +586,7 @@ Examples:
             parts.append(f"{'Removed' if remove else 'Ticked off'} {joined(done)}. " + (f"{left} left." if left else "Nothing left on it."))
         if missing:
             parts.append(f"I can't find {joined(missing)} on your {title}.")
-        return " ".join(parts)
+        return Result(" ".join(parts), how=How.NOT_DONE if missing else How.DONE)
 
     def _hits(self, search: str) -> list[str]:
         """The quick notes that fit a search."""

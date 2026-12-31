@@ -14,6 +14,7 @@ import time
 from loguru import logger
 
 import alerts
+import announce
 import apps
 import elsewhere
 import rough
@@ -54,6 +55,7 @@ def look(news: bool = False) -> dict:
         "charging": bool(battery and battery.power_plugged),
         "disk": shutil.disk_usage("C:/").free / 1e9,
         "news": alerts.fresh() if news else None,
+        "ears": announce.ears,
     }
 
 
@@ -76,7 +78,7 @@ def words(entry: Entry) -> str:
 
 
 def waiting(kind: str = "") -> list[Entry]:
-    return [e for e in book.of("after") if e.after.startswith(f"when:{kind}")]
+    return [e for e in book.of("after") if e.after.startswith(f"when:{kind}") and rough.mine(e)]
 
 
 async def fire(entry: Entry, fact: str = ""):
@@ -88,7 +90,7 @@ async def fire(entry: Entry, fact: str = ""):
     if entry.do:
         await rough.carry_out(entry.do, fact, entry.sure)
     else:
-        await skills.speak_up(" ".join(filter(None, [start, entry.say])).strip(), True)
+        await skills.speak_up(" ".join(filter(None, [start, entry.say])).strip(), True, must=True)
 
 
 def back() -> list[Entry]:

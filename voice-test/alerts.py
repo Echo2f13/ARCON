@@ -14,11 +14,12 @@ from datetime import datetime, timedelta
 
 from loguru import logger
 
+import announce
 import elsewhere
 import screen
 import sight
 from reminders import clock_words, day_words
-from skills import Skill, Turns, shape
+from skills import Skill, Turns, bare, shape
 from sounds import closest
 
 OWN = re.compile(r"\barcon\b", re.I)
@@ -92,6 +93,8 @@ def about(alert_app: str, title: str, name: str) -> bool:
 
 
 def told(alert: Alert) -> str:
+    if announce.secret(alert.app, alert.title, alert.text):
+        return "something private; please look at it yourself"
     text = re.sub(r"https?://\S+", "a link", alert.text)
     text = " ".join(text.split())
     text = text if len(text) < 220 else text[:200].rsplit(" ", 1)[0] + ", and so on"
@@ -103,6 +106,9 @@ def ended(text: str) -> str:
 
 
 WAITS = re.compile(r"\b(wait(?:s|ing)? (?:for|on)|(?:have|need|got) to (?:answer|reply|respond)|should i (?:answer|reply)|who(?:'s| is) waiting|by when|until when|wants? (?:something |anything )?from me|what does \w+ want)\b", re.I)
+ANNOUNCE = re.compile(r"(?:please )?(?:announce|(?:always )?tell me about|read out who writes on) (?:my |the |new |all )*(?P<app>[\w .]{2,25}?)(?:'s)? (?:messages?|notifications?|mails?)(?: (?:when|while) we(?:'re| are)? talk(?:ing)?| by yourself| from now on)?", re.I)
+SILENCE = re.compile(r"(?:please )?(?:stop announcing|don't announce|do not announce|no longer announce) (?:my |the |new |any |all )*(?P<app>[\w .]{2,25}?)?(?:'s)? ?(?:messages?|notifications?|mails?)?(?: any ?more)?", re.I)
+ANNOUNCED = re.compile(r"(?:which|what) (?:messages|apps|notifications) do you announce|what do you announce", re.I)
 MAILS = re.compile(r"\b(inbox|\w*mail|outlook|slack|teams|whatsapp|telegram|discord|messenger|messages|linkedin|chat|signal)\b", re.I)
 
 
@@ -113,6 +119,14 @@ class Alerts(Skill):
     def __init__(self):
         super().__init__()
         self._those: list[Alert] = []
+
+    def plain(self, text: str) -> dict | None:
+        said = bare(text).replace("\u2019", "'")
+        for do, pattern in (("announced", ANNOUNCED), ("silence", SILENCE), ("announce", ANNOUNCE)):
+            if m := pattern.fullmatch(said):
+                app = (m.groupdict().get("app") or "").strip()
+                return {"do": do, "name": "" if re.fullmatch(r"messages?|notifications?|new|my|", app, re.I) else app, "minutes": 0}
+        return None
 
     async def _found(self) -> list[Alert]:
         return await asyncio.to_thread(everything)
@@ -127,9 +141,21 @@ class Alerts(Skill):
             say, note = await look.act({"do": "screen", "question": turns[-1][1]}, turns)
             self.hide = look.hide
             return say, note
+        if want["do"] in ("announce", "silence", "announced"):
+            if not self.LOOKS:
+                return "I can do that for your PC's notifications so far, not yet for your phone's.", ""
+            app = " ".join(want["name"].split())
+            app = app if app != app.lower() else app.title().replace("Whatsapp", "WhatsApp")
+            if want["do"] == "announce" and not app:
+                return "From which app should I announce messages?", ""
+            return announce.on(app) if want["do"] == "announce" else announce.off(app) if want["do"] == "silence" else announce.which(), ""
         if want.get("yes"):
             await self._clear(self._those)
-            return f"Cleared {len(self._those)}.", ""
+            for wait in (0.1, 0.4, 0.8):  # they go one after the other
+                await asyncio.sleep(wait)
+                if not (left := {a.id for a in await self._found()} & {a.id for a in self._those}):
+                    break
+            return f"Cleared {len(self._those) - len(left)}." + (f" {len(left)} couldn't be cleared." if left else ""), ""
         try:
             found = await self._found()
         except NotAllowed:

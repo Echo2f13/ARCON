@@ -18,16 +18,19 @@ from datetime import datetime
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, Body, Depends, Query
 from loguru import logger
 
 import butler
+import catchup
 import copies
 import link
 import share
+import tasks
 from elsewhere import ON_PC
 from memory import CALLS
 from reminders import Reminders, announcement
+from voiceprint import voice
 
 STATE = Path(__file__).resolve().parent / "brain" / "state"
 MEMORY = Path(__file__).resolve().parent / "brain" / "workspace" / "MEMORY.md"
@@ -77,6 +80,15 @@ class StandIn:
         self.calls: list = []
         self._http = httpx.AsyncClient(base_url=share.SERVER, timeout=httpx.Timeout(5, connect=1)) if self.linked else None
 
+    def mine(self, plan) -> bool:
+        """Whether this machine looks after a plan of the rough book. On the PC those of the server are only borrowed."""
+        if not self.linked:
+            return True
+        since = catchup.since()
+        if since and plan.at > since:
+            return True  # made here, while the server is away
+        return self.here and (not since or plan.after == "time" or plan.after.startswith("when:"))  # the server's own tasks and downloads are not here
+
     async def _ask(self, way: str, address: str, **want):
         reply = await self._http.request(way, address, headers={"x-arcon-pc": share.token(), "x-arcon": "1"}, **want)
         return reply.raise_for_status().json()
@@ -90,6 +102,7 @@ class StandIn:
         except (httpx.HTTPError, ValueError) as e:
             logger.warning(f"The server did not take the call, so it stays here: {e!r}")
             self.near = False
+            self._borrow()
             return None
 
     async def only_me(self, only: bool):
@@ -145,10 +158,24 @@ class StandIn:
                     logger.warning(f"Could not copy what the server knows: {e!r}")
                     await asyncio.sleep(900)
 
+    def _borrow(self):
+        """Work with the server's books from now on, until it is back."""
+        try:
+            copy = _read(COPY)
+            if copy.get("books") and not catchup.borrowed():
+                catchup.borrow(copy["books"])
+                tasks.desk.take(copy.get("works", []))
+        except Exception as e:
+            logger.warning(f"Could not take the server's books: {e!r}")
+
     async def _copy(self):
-        new = await self._ask("GET", "/api/copy")
-        if new["reminders"] != _read(COPY).get("reminders"):
-            _write(COPY, json.dumps({"reminders": new["reminders"], "at": time.time()}))
+        new = await self._ask("GET", "/api/copy", params={"voice": voice.mark()})
+        last = _read(COPY)
+        if any(new.get(part) != last.get(part) for part in ("reminders", "books", "works")):
+            _write(COPY, json.dumps({"reminders": new["reminders"], "books": new.get("books"), "works": new.get("works", []), "at": time.time()}))
+        if new.get("voice"):
+            voice.take_over(new["voice"])
+            logger.info("Took over the user's voice as the server knows it")
         if new["memory"] and new["memory"] != (MEMORY.read_text("utf-8") if MEMORY.exists() else ""):
             _write(MEMORY, new["memory"])
 
@@ -158,6 +185,7 @@ class StandIn:
         if self._copied and not self._stepped:  # it was there a moment ago. At the start of the PC the greeting says it
             await butler.tell("I can't reach your home server any more, so I'm running on your PC until it is back.", "soon", "server", lasts=1800)
         self._stepped = time.monotonic()
+        self._borrow()
         now, took, spoken = datetime.now().astimezone(), {}, []
         _write(DUTY, json.dumps({"id": uuid.uuid4().hex, "took": took, "gone": spoken}))
         self.here = True
@@ -187,8 +215,12 @@ class StandIn:
         new = [facts(j) for id, j in jobs.items() if id not in ours]
         spoken = [id for id in same if took[id]["id"] in self.reminders._said_run]
         files = sorted(FOR_SERVER.glob("*.json"))
-        if duty or new or files:
-            news = {"id": duty.get("id") or uuid.uuid4().hex, "gone": gone, "spoken": spoken, "new": new, "calls": [_read(f) for f in files]}
+        books, began = catchup.news(), catchup.since()
+        works = [w for w in tasks.desk.finished() if began and w["ended"] > began and w["began"] not in {x["began"] for x in _read(COPY).get("works", [])}]
+        if duty or new or files or books or works:
+            if not duty:  # the same number if the answer gets lost and this is sent again
+                _write(DUTY, json.dumps(duty := {"id": uuid.uuid4().hex, "took": {}, "gone": []}))
+            news = {"books": books, "works": works, "id": duty.get("id") or uuid.uuid4().hex, "gone": gone, "spoken": spoken, "new": new, "calls": [_read(f) for f in files]}
             await self._ask("POST", "/api/hand-back", json=news, timeout=30)
             logger.info(f"Handed back to the server: {len(gone)} reminders done, {len(new)} new, {len(files)} calls")
             for job in jobs.values():
@@ -196,6 +228,10 @@ class StandIn:
             for file in files:
                 file.unlink()
             DUTY.unlink(missing_ok=True)
+        catchup.give_back()
+        for item in list(butler.kept.get("waiting", [])):  # what waited here for a good moment
+            if await share.tell_server(item["text"], True, item["private"], item["weight"], item["kind"], number=item["id"]):
+                butler.passed(item["id"])
         return True
 
 
@@ -205,20 +241,21 @@ stand = StandIn()
 # -- the server's side -----------------------------------------------------------------------------
 
 router = APIRouter(prefix="/api", dependencies=[Depends(share.allowed)])
-_taken: list[str] = []  # what was handed back already, in case the PC did not hear that it arrived
+TAKEN = STATE / "handed-back.json"  # what was handed back already, in case the PC did not hear that it arrived, or this one restarted in between
 
 
 @router.get("/copy")
-async def copy():
+async def copy(voice_there: str = Query("", alias="voice")):
     """What the PC needs to step in. It asks every half minute."""
     stand.reminders.settled.set()  # it has nothing to hand back, or did so already
     jobs = await stand.reminders.waiting()
-    return {"reminders": [facts(j) | {"id": j["id"]} for j in jobs], "memory": MEMORY.read_text("utf-8") if MEMORY.exists() else ""}
+    return {"reminders": [facts(j) | {"id": j["id"]} for j in jobs], "memory": MEMORY.read_text("utf-8") if MEMORY.exists() else "",
+            "books": catchup.all_books(), "works": tasks.desk.finished(), "voice": voice.kept() if voice.known and voice.mark() != voice_there else None}
 
 
 @router.post("/hand-back")
-async def hand_back(id: str = Body(), gone: list[str] = Body(), spoken: list[str] = Body(), new: list[dict] = Body(), calls: list[dict] = Body()) -> bool:
-    if id in _taken:
+async def hand_back(id: str = Body(), gone: list[str] = Body(), spoken: list[str] = Body(), new: list[dict] = Body(), calls: list[dict] = Body(), books: dict = Body({}), works: list[dict] = Body([])) -> bool:
+    if id in (taken := _read(TAKEN).get("ids", [])):
         return True
     ours = stand.reminders
     jobs = {j["id"]: j for j in await ours._jobs()}
@@ -228,11 +265,13 @@ async def hand_back(id: str = Body(), gone: list[str] = Body(), spoken: list[str
         if one in jobs:
             await ours._remove(jobs[one])
     ours.elsewhere |= set(spoken)
+    catchup.take(books)
+    tasks.desk.take(works)
     for n, call in enumerate(c for c in calls if c.get("turns")):
         CALLS.mkdir(exist_ok=True)
         _write(CALLS / f"{datetime.now():%Y%m%d-%H%M%S}-{n:06d}.json", json.dumps(call, ensure_ascii=False))
     ours.page.changed()
     ours.settled.set()
-    _taken.append(id)
+    _write(TAKEN, json.dumps({"ids": [*taken, id][-50:]}))
     logger.info(f"The PC stood in: {len(gone)} reminders done, {len(new)} new, {len(calls)} calls")
     return True

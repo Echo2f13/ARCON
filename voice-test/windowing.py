@@ -11,14 +11,17 @@ import json
 import re
 import time
 from ctypes import wintypes as w
+from difflib import SequenceMatcher
 
 import httpx
 from loguru import logger
 
 import apps
 import clicking
+import runner
 import sight
 import skills
+from runner import How, Result
 from lookup import ask_cloud, ask_local
 from skills import NO, Skill, Turns, bare, on_com, shape
 from sounds import closest
@@ -85,16 +88,99 @@ def press(keys: str):
     _send([(c, user32.MapVirtualKeyW(c, 0), mark(c)) for c in codes] + [(c, user32.MapVirtualKeyW(c, 0), mark(c) | 2) for c in reversed(codes)])
 
 
-def write(text: str, new_line: str):
-    """Type a text. new_line: the keys for a new line, or "" to keep it in one."""
+def write(text: str, new_line: str, at_once: int = 40, into: int = 0):
+    """Type a text. new_line: the keys for a new line, or "" to keep it in one. at_once: how many letters the program can take.
+    into: the window that must stay in front, or the rest would land somewhere else."""
     lines = text.replace("\r", "").split("\n")
     for n, line in enumerate(lines):
         if n:
             press(new_line) if new_line else write(" ", "")
         units = memoryview(line.encode("utf-16-le")).cast("H")
-        for at in range(0, len(units), 40):
-            _send([event for unit in units[at : at + 40] for event in ((0, unit, 4), (0, unit, 4 | 2))])
-            time.sleep(0.012)  # some programs lose letters otherwise
+        for at in range(0, len(units), at_once):
+            if into and user32.GetForegroundWindow() != into:
+                raise ValueError("Another window came in front, so I stopped typing.")
+            _send([event for unit in units[at : at + at_once] for event in ((0, unit, 4), (0, unit, 4 | 2))])
+            time.sleep(0.012 if at_once > 1 else 0.004)  # some programs lose letters otherwise
+
+
+class _Focus(ctypes.Structure):
+    _fields_ = [("size", w.DWORD), ("flags", w.DWORD), *((name, w.HWND) for name in ("active", "focus", "capture", "menu", "move", "caret")), ("box", w.RECT)]
+
+
+def text_box(window: apps.Window) -> int:
+    """The box with the cursor, if it is one of Windows' own (Notepad has one). Such a box takes a whole text as it is."""
+
+    def fits(box: int) -> bool:
+        name = ctypes.create_unicode_buffer(80)
+        user32.GetClassNameW(w.HWND(box), name, 80)
+        return bool(re.match(r"(?:edit$|rich ?edit)", name.value, re.I))
+
+    focus = _Focus(ctypes.sizeof(_Focus))
+    if user32.GetGUIThreadInfo(user32.GetWindowThreadProcessId(w.HWND(window.handle), None), ctypes.byref(focus)) and focus.focus and fits(focus.focus):
+        return focus.focus
+    if window.exe.lower() != "notepad":
+        return 0
+    # The new Notepad does not tell which box has the cursor. Each tab has one, and only that of the open tab can be seen.
+    boxes: list[int] = []
+
+    @ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    def each(box, _):
+        if fits(box) and user32.IsWindowVisible(w.HWND(box)):
+            boxes.append(box)
+        return True
+
+    user32.EnumChildWindows(w.HWND(window.handle), each, 0)
+    return boxes[0] if len(boxes) == 1 else 0
+
+
+def _tell(box: int, message: int, first: int, second) -> int | None:
+    """Tell a text box something and wait for it; None if it does not answer."""
+    came = ctypes.c_size_t()
+    ok = user32.SendMessageTimeoutW(w.HWND(box), message, ctypes.c_size_t(first), second, 2, 2000, ctypes.byref(came))
+    return came.value if ok else None
+
+
+def put(box: int, text: str, instead: bool = False):
+    """Put a text where the cursor is, or instead of all that is there. The program's own undo takes it back."""
+    if instead:
+        _tell(box, 0xB1, 0, ctypes.c_ssize_t(-1))  # select everything
+    _tell(box, 0xC2, 1, ctypes.c_wchar_p(text.replace("\r", "").replace("\n", "\r\n")))
+
+
+def standing(box: int) -> str | None:
+    """What stands in the text box with the cursor now, or None if the program does not tell."""
+    if box:
+        if (size := _tell(box, 0xE, 0, None)) is None:
+            return None
+        text = ctypes.create_unicode_buffer(size + 1)
+        return None if _tell(box, 0xD, size + 1, text) is None else text.value
+    import uiautomation as auto
+
+    try:
+        now = auto.GetFocusedControl()
+        if not now or now.Element.CurrentIsPassword:
+            return None
+        if pattern := now.GetPattern(10014):
+            return pattern.DocumentRange.GetText(200000)
+        return pattern.Value if (pattern := now.GetPattern(10002)) else None
+    except Exception as e:
+        logger.debug(f"The box did not tell its text: {e!r}")
+        return None
+
+
+def _plain(text: str) -> str:
+    return " ".join(re.findall(r"\w+", text.lower()))
+
+
+def came_out(text: str, before: str | None, after: str | None) -> bool | None:
+    """Whether a text stands there now as it was meant. A program may correct a word or a quotation mark by itself."""
+    if after is None or not (meant := _plain(text)):
+        return None
+    now, was = _plain(after), _plain(before or "")
+    if now.count(meant) > was.count(meant) or now == meant:
+        return True
+    same = sum(m.size for m in SequenceMatcher(None, meant.split(), now.split(), autojunk=False).get_matching_blocks())
+    return now != was and same >= 0.85 * len(meant.split()) and len(now) - len(was) > 0.8 * len(meant)
 
 
 def into_password() -> bool:
@@ -274,6 +360,17 @@ def push(element):
 
 
 typed: list[str] = []  # what ARCON typed last, piece by piece
+said_before = ""  # what it typed before that
+typed_into: dict[str, int] = {}  # the window and the box it went into
+SAID_BEFORE = re.compile(r"\W*(?:.*\b(?:type|write|put)\W+)?(?:what|the words|the text|everything|all) (?:that )?(?:i|i've|i have|i'd|i had) (?:just )?(?:said|told|dictated|given|gave)\b.{0,40}", re.I | re.S)
+
+
+def _start_anew():
+    global said_before
+    if typed:
+        said_before = "".join(typed).strip()
+    typed.clear()
+
 from_window = False  # it answers something that was on the screen, so it stays on this PC
 
 
@@ -281,7 +378,7 @@ CLICK = re.compile(r"(?:(double|right)[- ]?)?click (?:on |at )?(?:the )?(?P<what
 
 
 class Windowing(Skill):
-    SHAPE = shape(do=str, app=str, text=str, button=str, keys=str, times=int, more=bool, how=str)
+    SHAPE = shape(do=str, app=str, text=str, button=str, keys=str, times=int, more=bool, how=str, instead=bool)
 
     def plain(self, text: str) -> dict | None:
         """ "Click on Continue" needs no model to be understood, so it also works without the cloud."""
@@ -308,7 +405,7 @@ class Windowing(Skill):
     async def _do(self, want: dict, turns: Turns) -> tuple[str, str]:
         do, self.hide = want["do"], False
         if do == "read_back":
-            return "".join(typed).strip() or "I haven't typed anything lately.", ""
+            return await on_com(self._read_back, want)
         if do in ("compose", "rewrite"):
             old = "".join(typed) if do == "rewrite" else ""
             try:
@@ -318,8 +415,10 @@ class Windowing(Skill):
                 return str(e) if str(e) == "No window is open." else "I couldn't think of a good text just now. Please try again.", ""
             if old:
                 await on_com(self._act, want | {"do": "erase", "times": len(old)})
-            say = await on_com(self._act, want | {"do": "type", "text": text})
-            return say.replace("Typed it.", f"I wrote {len(text.split())} words."), ""
+            came = await on_com(self._act, want | {"do": "type", "text": text})
+            say = came.say if isinstance(came, Result) else came
+            say = say.replace("Typed it.", f"I wrote {len(text.split())} words.")
+            return Result(say, how=came.how, checked=came.checked) if isinstance(came, Result) else (say, "")
         logger.info(f"Window: {do}")  # not what is typed
         if clicking.locked():
             return clicking.LOCKED, ""
@@ -329,7 +428,8 @@ class Windowing(Skill):
             if do == "type" and want.get("button"):  # "type hello in the search box"
                 if (say := await self._click(want | {"do": "click", "how": ""}, turns)) and not say.startswith("The cursor is in"):
                     return say, ""
-            return await on_com(self._act, want), ""
+            came = await on_com(self._act, want)
+            return came if isinstance(came, Result) else (came, "")
         except ValueError as e:
             return str(e), ""
         except OSError as e:
@@ -359,6 +459,8 @@ class Windowing(Skill):
         else:
             window = front()
         handle, called = w.HWND(window.handle), apps.app_of(window)
+        if do in (*SIDES, "maximize", "minimize", "restore", "on_top", "not_on_top"):
+            runner.about_to(str(window.handle), "", do)
         if do in SIDES:
             place(window, do)
             return f"{called} is {'in the middle' if do == 'center' else 'in the ' + do.replace('_', ' ') if 'half' in do else f'on the {do}'}."
@@ -368,24 +470,34 @@ class Windowing(Skill):
         if do == "other_screen":
             if user32.GetSystemMetrics(80) < 2:
                 return "You have only one screen."
+            on = lambda: user32.MonitorFromWindow(handle, 2)
+            before = on()
             press("win+shift+right")
-            return f"{called} is on the other screen."
+            for _ in range(10):
+                time.sleep(0.1)
+                if on() != before:
+                    return f"{called} is on the other screen."
+            return f"I couldn't move {called} to the other screen."
         if do in ("on_top", "not_on_top"):
             user32.SetWindowPos(handle, w.HWND(-1 if do == "on_top" else -2), 0, 0, 0, 0, 0x1 | 0x2)
             return f"{called} stays in front of everything." if do == "on_top" else f"{called} is a normal window again."
         if do == "ready":
-            typed.clear()
+            _start_anew()
             into_a_box(window)
             return "I don't type into password fields." if sight.secret(window) or into_password() else ""
         if do == "type":
             if not want["more"]:
-                typed.clear()
+                _start_anew()
                 into_a_box(window)
-            say = self._type(want["text"], window)
+            text = want["text"]
+            if SAID_BEFORE.fullmatch(text) and said_before:
+                text = said_before
+            came = self._type(text, window, bool(want.get("instead")) and not want["more"])
+            say = came.say if isinstance(came, Result) else came
             if window.exe.lower() == "claude" and not want["more"] and say.startswith("Typed"):  # a prompt is only sent after a yes
                 self.question = want | {"do": "send", "text": "", "button": "", "app": "Claude"}
                 return f"It's in Claude's prompt box: {want['text']} Shall I send it?" if want["text"][-1:] in ".!?" else f"It's in Claude's prompt box: {want['text']}. Shall I send it?"
-            return say
+            return came
         if do == "keys":
             keys = re.sub(r"\s*(?:\+|\bplus\b|\band\b|-)\s*|\s+", "+", want["keys"].lower().replace("control", "ctrl").replace("windows", "win").replace("page up", "pageup").replace("page down", "pagedown")).strip("+")
             if not keys or any(k not in KEYS for k in keys.split("+")):
@@ -421,15 +533,60 @@ class Windowing(Skill):
             return say or "Okay."
         return "I can't do that with a window."
 
-    def _type(self, text: str, window: apps.Window) -> str:
+    def _read_back(self, want: dict) -> Result | tuple[str, str]:
+        """What was typed, and whether it really stands there."""
+        meant = "".join(typed).strip()
+        if not meant:
+            return "I haven't typed anything lately.", ""
+        try:
+            window = named(want.get("app") or "") or sight.in_front()
+        except ValueError:
+            window = None
+        if not window or window.handle != typed_into.get("window") or sight.secret(window):
+            return f"I can't see that window now. This is what I meant to type: {meant}", ""
+        there = standing(typed_into["box"]) if typed_into.get("box") else sight.ask_program(window, False).text or None
+        if came_out(meant, "", there):
+            return Result(meant)
+        if there is None:
+            return f"I can't read that window. This is what I meant to type: {meant}", ""
+        self.hide = True  # what stands in the user's window
+        return Result(f"It went wrong there. You said: {meant} The window says: {there.strip()[:400] or 'nothing'}", how=How.NOT_DONE)
+
+    def _type(self, text: str, window: apps.Window, instead: bool = False) -> str | Result:
         if not text.strip():
             raise ValueError("What should I type?")
         if sight.secret(window) or into_password():
             return "I don't type into password fields."
         exe = window.exe.lower()
+        said = "Typed it." if exe in WRITERS | SHELLS else "Typed it. I haven't sent anything."
         typed.append(text)
-        write(text, "" if exe in SHELLS else "enter" if exe in WRITERS else "shift+enter")
-        return "Typed it." if exe in WRITERS | SHELLS else "Typed it. I haven't sent anything."
+        box = 0 if exe in SHELLS else text_box(window)
+        typed_into.update(window=window.handle, box=box)
+        before = None if exe in SHELLS else standing(box)
+        if box:
+            put(box, text, instead)
+            if (after := standing(box)) is not None and came_out(text, "" if instead else before, after):
+                return Result(said)
+            if after != before:
+                return Result("That didn't come out right in the window. Say undo typing, and I'll take it out.", how=How.NOT_DONE)
+        if instead:  # only now, so that nothing is lost if the box took it
+            if exe in SHELLS:
+                raise ValueError("I can't replace what is in a terminal.")
+            press("ctrl+a")
+        new_line = "" if exe in SHELLS else "enter" if exe in WRITERS else "shift+enter"
+        try:
+            write(text, new_line, 40 if exe in SHELLS or clicking._chromium(window) else 1, window.handle)
+        except ValueError as e:
+            return Result(str(e), how=How.NOT_DONE)
+        if before is None:
+            return Result(said, how=How.CANNOT_TELL, checked=False)
+        for _ in range(6):
+            time.sleep(0.05)
+            if came_out(text, "" if instead else before, after := standing(box)):
+                return Result(said)
+        if after is None or after == before:  # some programs tell an old text for a while
+            return Result(said, how=How.CANNOT_TELL)
+        return Result("That didn't come out right in the window. Say undo typing, and I'll take it out.", how=How.NOT_DONE)
 
     async def _click(self, want: dict, turns: Turns) -> str:
         """Press, click, double-click or right-click what they mean, and tell what came of it."""
@@ -477,6 +634,26 @@ class Windowing(Skill):
         if after and (after.handle != window.handle or after.title != before) and after.title:
             return f"{done} {name}. {clicking_title(after)} is open now."
         return f"{done} {name}."
+
+
+async def _as_put(change: dict) -> bool | None:
+    """Whether a window is as it should be now."""
+    handle, do = w.HWND(int(change["key"])), change["now"]
+    if not user32.IsWindow(handle):
+        return None
+    if do in ("maximize", "minimize"):
+        return bool(user32.IsZoomed(handle) if do == "maximize" else user32.IsIconic(handle) or not user32.IsWindowVisible(handle))
+    if do in ("on_top", "not_on_top"):
+        return bool(user32.GetWindowLongW(handle, -20) & 0x8) == (do == "on_top")
+    if user32.IsZoomed(handle) and do in SIDES or user32.IsIconic(handle):
+        return False
+    return True
+
+
+runner.card(
+    ability="Windowing", does=(*SIDES, "maximize", "minimize", "restore", "on_top", "not_on_top"), can="moves windows about", limits="some windows have a size of their own and do not fill the whole side",
+    where="pc", risk="undo", within=12, look=_as_put, check=True, failed="I tried, but that window didn't go along.",
+)  # fmt: skip
 
 
 def clicking_title(window: apps.Window) -> str:

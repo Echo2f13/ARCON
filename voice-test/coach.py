@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta
 from loguru import logger
 
 import lookup
+import pagefile
 import vault
 from questions import AREAS, BANK
 from skills import Skill, Turns, bare, shape
@@ -61,7 +62,7 @@ def lines() -> list[dict]:
 def write_down(area: str, topic: str, points: int, better: str):
     text = vault.read(PAGE) or HEAD
     again = date.today() + timedelta(days=AGAIN[points])
-    vault.write(PAGE, f"{text.rstrip()}\n| {date.today()} | {AREAS[area]} | {topic} | {points} | {better.replace('|', '/')} | {again} |\n")
+    pagefile.write(PAGE, f"{text.rstrip()}\n| {date.today()} | {AREAS[area]} | {topic} | {points} | {better.replace('|', '/')} | {again} |\n")
 
 
 def choose(areas: list[str], number: int, topic: str = "") -> list[tuple]:

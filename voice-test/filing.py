@@ -18,9 +18,11 @@ from pathlib import Path
 from loguru import logger
 
 import files
+import runner
 import skills
 import vault
 from files import KINDS, likeness, spoken_name
+from runner import How, Result
 from skills import Skill, Turns, on_com, shape
 
 ROOTS = [files.HOME]  # where something may be changed
@@ -369,6 +371,8 @@ class Filing(Skill):
             if want.get("yes"):
                 do, pairs = self._ready
                 return await on_com(self._carry_out, do, pairs), ""
+            if do == "undo" and not undo.steps and (number := runner.newest("Filing")[0]):  # from before a restart
+                return ("That is as it was again." if await runner.undo_number(number) else "That is different by now, so I left it."), ""
             if do == "undo":
                 if ask := undo.long_ago():
                     self._ready, self.question = ("undo", []), {"do": "undo"}
@@ -397,6 +401,7 @@ class Filing(Skill):
             folder = allowed(folder_called(place + (want["new_name"] or next(iter(want["names"]), "")), make=True))
             if folder.exists():
                 return f"There is a folder {folder.name} in {folder.parent.name} already.", None
+            runner.about_to(str(folder), None, str(folder))
             folder.mkdir(parents=True)
             undo.add("made", [(folder, folder)])
             return f"Made the folder {folder.name} in {folder.parent.name}.", None
@@ -464,6 +469,7 @@ class Filing(Skill):
             if source.suffix.lower() != ".zip":
                 raise No("I can only unpack zip files.")
             target = free(source.with_suffix(""))
+            runner.about_to(str(target), None, str(target))
             with zipfile.ZipFile(source) as packed:
                 if sum(i.file_size for i in packed.infolist()) > min(20e9, shutil.disk_usage(source.parent).free * 0.8):
                     raise No("That is too big to unpack here.")
@@ -471,17 +477,24 @@ class Filing(Skill):
             return f"Unpacked it into the folder {target.name}, next to it."
         name = re.sub(r'[<>:"/\\|?*]', " ", want["new_name"]).strip(" .") or (paths[0].stem if len(paths) == 1 else f"{paths[0].parent.name} {datetime.now():%Y-%m-%d}")
         target = free(paths[0].parent / f"{name.removesuffix('.zip')}.zip")
+        runner.about_to(str(target), None, str(target))
         with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as packed:
             for path in paths:
                 for file in [path] if path.is_file() else (f for f in path.rglob("*") if f.is_file()):
                     packed.write(file, file.relative_to(path.parent))
+        with zipfile.ZipFile(target) as packed:
+            if packed.testzip() or not packed.namelist():
+                target.unlink()
+                raise No("The zip file came out broken, so I threw it away. Your files are as they were.")
         undo.add("made", [(target, target)])
         return f"Packed {named(paths)} into {target.stem}, {gb(target.stat().st_size)}."
 
-    def _carry_out(self, do: str, pairs: list[tuple[Path, Path]]) -> str:
+    def _carry_out(self, do: str, pairs: list[tuple[Path, Path]]) -> str | Result:
         if do == "undo":
             return undo.last()
         if do == "deleted":
+            for a, _ in pairs:
+                runner.about_to(str(a), str(a), None)
             recycle([a for a, _ in pairs])
             undo.add(do, pairs)
             skills.before(f"{len(pairs)} files were not in the Recycle Bin; files undo brings them back")
@@ -491,6 +504,7 @@ class Filing(Skill):
             try:
                 new.parent.mkdir(parents=True, exist_ok=True)
                 new = free(new)
+                runner.about_to(str(old), None if do == "copied" else str(old), str(new))
                 if do == "copied":
                     shutil.copytree(old, new) if old.is_dir() else shutil.copy2(old, new)
                 else:
@@ -504,9 +518,11 @@ class Filing(Skill):
             skills.before("files undo takes it back")
         problem = f" {named(stuck)} stayed, because a program has {'it' if len(stuck) == 1 else 'them'} open." if stuck else ""
         if not done:
-            return problem.strip()
+            return Result(problem.strip(), how=How.NOT_DONE)
         same = len(done) == 1 and done[0][0].parent == done[0][1].parent
         names = named([b for _, b in done]) if len(done) < 4 else f"{len(done)} files"
+        if stuck:  # part of it: said as it is, whatever a look finds
+            return Result(f"{'Copied' if do == 'copied' else 'Moved'} {names}.{problem}", how=How.CANNOT_TELL)
         if same:
             return f"It's called {done[0][1].stem if done[0][1].is_file() else done[0][1].name} now.{problem}"
         places = {b.parent.name for _, b in done}
@@ -530,3 +546,27 @@ def weigh(place: Path) -> tuple[int, int, tuple[int, Path]]:
 
 def gb(size: float) -> str:
     return f"{size / 1e9:.1f} gigabytes" if size > 1e9 else f"{round(size / 1e6)} megabytes" if size > 1.5e6 else f"{round(size / 1000)} kilobytes" if size > 1500 else "1 kilobyte"
+
+
+# -- looking ---------------------------------------------------------------------------------------
+
+
+async def _in_place(change: dict) -> bool | None:
+    """Whether a file is where it was meant to go, and no longer where it was."""
+    was, now = (change[k] and Path(change[k]) for k in ("was", "now"))
+    there, still = bool(now) and now.exists(), bool(was) and was.exists()
+    if there == bool(now) and not still:
+        return True
+    return False if not there and still == bool(was) else None
+
+
+async def _put_back(change: dict) -> bool:
+    if await _in_place(change) is not True or not change["was"] or not change["now"]:
+        return False
+    Path(change["was"]).parent.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(shutil.move, change["now"], change["was"])
+    return True
+
+
+runner.card(ability="Filing", does=("move", "rename", "tidy"), can="moves and renames files", limits="no more than a few hundred at once, nothing of Windows itself", where="pc", risk="undo", within=600, private=True, look=_in_place, undo=_put_back, check=True)
+runner.card(ability="Filing", does=("new_folder", "copy", "delete", "zip", "unzip"), can="makes folders, copies, packs, and puts files into the Recycle Bin", limits="never deletes for good", where="pc", risk="undo", within=600, private=True, look=_in_place, check=True)

@@ -18,10 +18,12 @@ from loguru import logger
 import elsewhere
 import music
 import reminder_words
+import runner
 import skills
 from sounds import closest
 from phone_does import NOT_ALLOWED, Does, Needs, PhoneAlerts, Phonecall
 from phone_hands import SWITCHES
+from runner import How, Result
 from skills import NO, Skill, Turns, bare, shape
 
 VOLUME = ("volume", "louder", "quieter", "mute", "unmute", "level")
@@ -224,6 +226,24 @@ def device(text: str) -> str:
 # What is said to a phone most. When recognition expects these words, 46 of 48 soft commands were right, without them 42.
 SAID = ["turn on the flash", "turn off the flash", "Bluetooth", "Wi-Fi", "do not disturb", "location", "mobile data", "hotspot", "brightness", "screenshot"]
 MOSTLY = ["WhatsApp", "Instagram", "YouTube", "Spotify", "Shazam", "Chrome", "Google Maps", "Gmail", "Notes", "Telegram"]
+
+
+async def _loud_as(change: dict) -> bool | None:
+    level = (await link.do("sound"))["level"]
+    return True if abs(level - change["now"]) <= 7 else False if change["was"] is not None and abs(level - change["was"]) <= 7 else None
+
+
+async def _as_loud_as_before(change: dict) -> bool:
+    if await _loud_as(change) is not True:
+        return False
+    await link.do("sound", do="volume", level=change["was"])
+    return True
+
+
+runner.card(
+    ability="Phone", does=tuple(f"Music {do}" for do in ("volume", "louder", "quieter", "mute", "unmute")), can="sets how loud the phone plays", limits="not the ringing of calls",
+    where="phone", risk="undo", within=15, look=_loud_as, undo=_as_loud_as_before,
+)  # fmt: skip
 
 
 class Phone(Does, Skill):
@@ -517,26 +537,27 @@ Examples:
     async def act(self, want: dict, turns: Turns) -> tuple[str, str]:
         self.question = None
         self._last, self._last_say = ("", None), ""
-        return await self._do(want, turns)
+        return await self._run(want, turns)
 
     async def _do(self, want: dict, turns: Turns) -> tuple[str, str]:
         self.did, kind = want["do"], want.get("ability", "Music")
         self.instead_of = kind
         try:
             if kind == "Music" and want["do"] in VOLUME:
-                return await self._loudness(want), ""
+                return await self._loudness(want)
             logger.info(f"Phone: {kind} {want['do']}")
             done = await getattr(self, f"_{'windowing' if kind == 'Dictation' else kind.lower()}")(want, turns)
         except Needs as e:
             return NOT_ALLOWED.get(str(e), NOT_ALLOWED["quiet"]), ""
         except Gone as e:
             logger.info(f"The phone did not take {kind} {want['do']}: {e}")
-            return GONE, ""
+            return Result(GONE, how=How.CANNOT_TELL if str(e) == "no answer" else How.NOT_DONE)
         return done if isinstance(done, tuple) else (done, "")
 
-    async def _loudness(self, want: dict) -> str:
+    async def _loudness(self, want: dict) -> Result:
         do = want["do"]
-        level, size = int(want.get("level", -1)), int(want.get("size") or 10)
+        wanted, size = int(want.get("level", -1)), int(want.get("size") or 10)
+        level = wanted
         if do == "volume" and level < 0:
             do = "level"
         order = {"do": "volume", "level": min(level, 100)} if do == "volume" else {"do": "step", "by": size if do == "louder" else -size} if do in ("louder", "quieter") else {"do": do}
@@ -545,10 +566,13 @@ Examples:
         level, was = now["level"], now["was"]
         if do != "level":
             skills.before(f"the phone's volume was {was}")
+            runner.about_to("phone volume", was, level)
         if do == "mute":
-            return "Your phone's sound is off. Calls still ring."
+            return Result("Your phone's sound is off. Calls still ring.")
         if do == "level":
-            return f"The volume on your phone is at {level} percent{', and muted' if now['muted'] else ''}."
+            return Result(f"The volume on your phone is at {level} percent{', and muted' if now['muted'] else ''}.")
         if do in ("louder", "quieter") and level == was:
-            return ("Your phone is as loud as it gets." if do == "louder" else "Your phone is silent already.")
-        return f"{'Volume' if self.here else 'Your phone is'} at {level} percent."
+            return Result("Your phone is as loud as it gets." if do == "louder" else "Your phone is silent already.")
+        if do == "volume" and abs(level - min(wanted, 100)) > 7:  # phones have about 15 steps
+            return Result(f"I couldn't set your phone's volume to {wanted} percent. It is at {level}.", how=How.NOT_DONE)
+        return Result(f"{'Volume' if self.here else 'Your phone is'} at {level} percent.")

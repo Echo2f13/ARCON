@@ -45,6 +45,7 @@ known_hosts*
 /HOME-SERVER.md
 /NIGHT.md
 /PHASES.md
+/TONIGHT.md
 /phone/home.txt
 /voice-test/link.json
 /voice-test/home_feed.py
@@ -52,3 +53,5 @@ known_hosts*
 /voice-test/web/orb.js
 .ruff_cache/
 /voice-test/home.json
+/tests/results/
+/tests/sounds/

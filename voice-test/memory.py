@@ -16,6 +16,8 @@ from pathlib import Path
 from loguru import logger
 
 import talks
+import label
+import lookup
 from lookup import CLOUD, ask_cloud, ask_local, without_private
 from pipecat.services.openclaw.client import OpenClawGatewayClient
 from reminders import calendar
@@ -146,7 +148,10 @@ class Memory(OpenClawGatewayClient):
         before, earlier = await self.read()
         facts, calls, changes = await learned(before, earlier, call["turns"], when, call.get("open"))
         if changes:
+            home = self.home
             await self._write(facts, calls)
+            if self.home != home:
+                await lookup.weather(self.home)  # finds out now whether there is such a place, not when they ask for the weather
         if gone := [change.removeprefix("forgot ").strip("'\"") for change in changes if change.startswith("forgot")]:
             facts_gone = [fact for fact in gone if fact in before]
             if asked := any(role == "user" and FORGET.search(text) for role, text in call["turns"]):  # what is only over was still said
@@ -176,12 +181,12 @@ def keep_call(path: Path, started: datetime, turns: list[tuple[str, str]]):
         _open.clear()
     for role, text in turns:
         if role != "user" and text not in _open:
-            _open[text] = without_private(text)
+            _open[text] = "(a code, not kept)" if label.of_text(text) == label.Label.NEVER else without_private(text)
     if any(role == "user" for role, _ in turns):
         path.parent.mkdir(parents=True, exist_ok=True)
         new = path.with_suffix(".new")
         new.write_text(
-            json.dumps({"at": started.isoformat(), "turns": turns, "open": [(role, text if role == "user" else _open[text]) for role, text in turns]}, ensure_ascii=False), encoding="utf-8"
+            json.dumps({"at": started.isoformat(), "turns": [(role, text if role == "user" else _open[text] if _open[text].startswith("(a code") else text) for role, text in turns], "open": [(role, text if role == "user" else _open[text]) for role, text in turns]}, ensure_ascii=False), encoding="utf-8"
         )
         new.replace(path)
 

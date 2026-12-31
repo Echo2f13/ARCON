@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Record for ARCON's tests</title>
+<style>
+  :root { color-scheme: dark; --line: #2c4a5a; --glow: #7fd6f2; }
+  body { margin: 0 auto; padding: 24px 16px 48px; max-width: 34rem; background: #08131a; color: #dcebf2; font: 17px/1.5 system-ui, sans-serif; }
+  h1 { font-size: 1.5rem; margin: 0 0 .25rem; } h2 { font-size: 1.15rem; margin: 2rem 0 .25rem; }
+  p { margin: .25rem 0 1rem; color: #a9c0cc; }
+  button { font: inherit; min-height: 48px; padding: 0 20px; border: 1px solid var(--line); border-radius: 8px; background: #11303f; color: inherit; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; } button:focus-visible { outline: 2px solid var(--glow); outline-offset: 2px; }
+  #now { min-height: 9rem; margin: 1.5rem 0 0; padding: 16px; border: 1px solid var(--line); border-radius: 8px; }
+  #say { font-size: 1.7rem; font-weight: 600; } meter { width: 100%; height: 14px; }
+</style>
+<h1>Record for ARCON's tests</h1>
+<p>The recordings stay on your PC. Nothing is sent to the internet.</p>
+<div id="now" aria-live="polite"><div id="say">Ready</div><p id="how">Choose what to record.</p><meter id="level" min="0" max="1" aria-label="How loud the microphone hears you"></meter></div>
+<h2>The name</h2>
+<p>100 calls in five groups of 20, about 6 minutes. Each time the name appears, say it once. You can stop after any group.</p>
+<button id="name">Record the name</button>
+<h2>The room</h2>
+<p>An hour of ordinary sound: fan, typing, television, talking to somebody else. Don't call ARCON meanwhile. It is saved every 5 minutes.</p>
+<button id="room">Record the room</button> <button id="stop" disabled>Stop</button>
+<script>
+const GROUPS = [
+  ["close-normal", "Hold the phone or sit as usual. Normal voice."],
+  ["close-soft", "Same place. Soft voice, as late at night."],
+  ["far-normal", "Go about 3 metres away. Normal voice."],
+  ["fan-normal", "Come back, with a fan, music or television on. Normal voice."],
+  ["quick", "Same place. Say it quickly, as when you are in a hurry."],
+];
+const $ = id => document.getElementById(id), wait = ms => new Promise(r => setTimeout(r, ms));
+const phone = /Android|iPhone/.test(navigator.userAgent), NAME = phone ? "Hey ARCON" : "Okay ARCON";
+const run = new Date().toISOString().slice(0, 19).replace(/\D/g, "");
+let mic, going = false;
+const show = (say, how) => { $("say").textContent = say; if (how !== undefined) $("how").textContent = how; };
+async function open() {
+  mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } });
+  const sound = new AudioContext(), ear = sound.createAnalyser(), data = new Float32Array(1024);
+  sound.createMediaStreamSource(mic).connect(ear); ear.fftSize = 1024;
+  const track = mic.getTracks()[0];
+  (function look() {
+    if (track.readyState === "ended") { sound.close(); $("level").value = 0; return; }
+    ear.getFloatTimeDomainData(data); $("level").value = Math.min(1, Math.sqrt(data.reduce((s, x) => s + x * x, 0) / data.length) * 8);
+    requestAnimationFrame(look);
+  })();
+}
+async function piece(ms) {
+  const parts = [], rec = new MediaRecorder(mic, { mimeType: "audio/webm;codecs=opus", audioBitsPerSecond: 64000 });
+  const over = new Promise((ok, no) => { rec.onstop = ok; rec.onerror = e => no(e.error || new Error("recording failed")); });
+  rec.ondataavailable = e => parts.push(e.data); rec.start();
+  for (const end = Date.now() + ms; going && Date.now() < end;) await wait(100);
+  if (rec.state !== "inactive") rec.stop();
+  await over; return new Blob(parts);
+}
+async function keep(kind, name, blob) {
+  const r = await fetch(`/keep/${kind}/${name}`, { method: "POST", body: blob });
+  if (!r.ok) throw new Error(`could not be saved (${r.status})`);
+}
+async function record(job) {
+  going = true; $("name").disabled = $("room").disabled = true; $("stop").disabled = false;
+  try { await open(); await job(); }
+  catch (e) { show("It stopped", e.name === "NotAllowedError" ? "The browser may not use the microphone. Allow it for this page and try again." : `${e.message}. What was saved before is kept.`); }
+  finally { going = false; mic?.getTracks().forEach(t => t.stop()); $("name").disabled = $("room").disabled = false; $("stop").disabled = true; }
+}
+$("stop").onclick = () => { going = false; };
+$("name").onclick = () => record(async () => {
+  let n = 0;
+  for (const [group, how] of GROUPS) {
+    for (let s = 8; s && going; s--) { show(`Starts in ${s}`, how); await wait(1000); }
+    for (let i = 1; i <= 20 && going; i++) {
+      show(NAME, `${how} ${i} of 20.`);
+      const blob = await piece(2500);
+      if (!going) break;
+      await keep("name", `${phone ? "phone" : "pc"}-${group}-${run}-${String(i).padStart(2, "0")}`, blob); n++;
+      show("…"); await wait(500);
+    }
+  }
+  show("Finished", `${n} calls saved. Thank you.`);
+});
+$("room").onclick = () => record(async () => {
+  let minutes = 0;
+  for (let i = 1; i <= 12 && going; i++) {
+    show("Listening to the room", `Part ${i} of 12. ${minutes} minutes saved.`);
+    const began = Date.now(), blob = await piece(300000);
+    await keep("room", `${phone ? "phone" : "pc"}-${run}-${String(i).padStart(2, "0")}`, blob); minutes += Math.round((Date.now() - began) / 60000);
+  }
+  show("Finished", `${minutes} minutes saved.`);
+});
+</script>
+</html>

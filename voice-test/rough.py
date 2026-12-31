@@ -11,6 +11,7 @@ The user sees all of it on the page "Rough book" in Obsidian.
 """
 
 import asyncio
+import contextlib
 import json
 import re
 import time
@@ -23,6 +24,7 @@ from loguru import logger
 import calc
 import music
 import pc
+import runner
 import skills
 import vault
 from reminders import at_fields, clock_words, day_words, length_words
@@ -58,11 +60,16 @@ class Book:
         self.last: tuple[float, float, str] | None = None  # when, the last result, its unit
         self._dirty = asyncio.Event()
         self.untold = True  # the brain has not seen what is kept in mind
+        self.read()
+
+    def read(self):
+        """Also when another machine's entries came in."""
         try:
             kept = json.loads(STATE.read_text("utf-8"))
             self.entries, self.values = [Entry(**e) for e in kept["entries"]], kept["values"]
         except (OSError, ValueError, KeyError, TypeError):
             pass
+        self.untold = True
 
     def jot(self, entry: Entry) -> Entry:
         self.entries.append(entry)
@@ -91,7 +98,10 @@ class Book:
     def save(self):
         old = time.time() - KEPT
         self.entries = [e for e in self.entries if e.kind == "after" or e.at > old][-80:]
-        STATE.write_text(json.dumps({"entries": [asdict(e) for e in self.entries], "values": self.values}, ensure_ascii=False), "utf-8")
+        text = json.dumps({"entries": [asdict(e) for e in self.entries], "values": self.values}, ensure_ascii=False)
+        STATE.write_text(text, "utf-8")
+        if STATE.read_text("utf-8") != text:
+            raise runner.NotWritten("of plans for later")
         self._dirty.set()
 
     @property
@@ -139,6 +149,15 @@ NAMES = {"recording": "the recording", "research": "the report", "build": "the b
 NEEDS_SUCCESS = re.compile(r"\b(deploy|push|publish|commit|merge|release|build|tests?|server)\b", re.I)  # pointless after a failed build
 
 
+async def ready():
+    """Returns once the plans are up to date. server.py puts its own here."""
+
+
+def mine(entry: Entry) -> bool:
+    """Whether this machine has to look after a plan. server.py puts its own here: two machines may know the same plan."""
+    return True
+
+
 async def carry_out(command: str, why: str = "", sure: bool = False):
     """Do a request the user made for later. server.py puts its own here."""
 
@@ -155,7 +174,7 @@ async def begin_watching(what: str) -> tuple[str, str]:
 
 async def happened(event: str, well: bool | None = True):
     """Something ended: do what was to come after it."""
-    for entry in [e for e in book.of("after") if e.after == event]:
+    for entry in [e for e in book.of("after") if e.after == event and mine(e)]:
         book.cross_out(entry)
         if well or well is False and not NEEDS_SUCCESS.search(entry.do):
             logger.info(f"Rough book: {event} is over, now the next thing")
@@ -165,7 +184,7 @@ async def happened(event: str, well: bool | None = True):
 
 
 async def look_at_events():
-    for event in {e.after for e in book.of("after")} & EVENTS.keys():
+    for event in {e.after for e in book.of("after") if mine(e)} & EVENTS.keys():
         going, how = EVENTS[event]
         if not await asyncio.to_thread(going):
             await asyncio.sleep(1.5)  # it is announced first
@@ -176,15 +195,17 @@ async def look_at_events():
 
 async def keep():
     """Runs as long as ARCON does: looks what is over, and writes the page."""
+    with contextlib.suppress(TimeoutError):  # on the server: the PC may have done some of it
+        await asyncio.wait_for(ready(), 60)
     song, written = None, ""
-    lost = [e for e in book.of("after") if e.after != "time" and not e.after.startswith("when:")]  # what they waited for ended with the last run
+    lost = [e for e in book.of("after") if mine(e) and e.after != "time" and not e.after.startswith("when:")]  # what they waited for ended with the last run
     for entry in lost:
         book.cross_out(entry)
     if lost:
         await skills.speak_up(f"I was restarted, so I no longer wait to do this: {'; '.join(e.do for e in lost)}.")
     while True:
         try:
-            for entry in [e for e in book.of("after") if e.after == "time" and e.due <= time.time()]:
+            for entry in [e for e in book.of("after") if e.after == "time" and e.due <= time.time() and mine(e)]:
                 book.cross_out(entry)
                 if time.time() - entry.due < LATE:
                     logger.info("Rough book: it is time for something")

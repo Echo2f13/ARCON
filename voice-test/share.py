@@ -22,10 +22,12 @@ from loguru import logger
 
 import apps
 import board
+import card
 import files
 import interpret
 import moments
 import music
+import runner
 import names
 import vault
 import voiceprint
@@ -105,11 +107,11 @@ def forget_voice() -> bool:
     return True
 
 
-async def tell_server(text: str, gentle: bool, private: bool = False, weight: str = "", kind: str = "") -> bool:
-    """Let the server say something, like "the build is done". weight and kind: see butler.tell, for what can wait."""
+async def tell_server(text: str, gentle: bool, private: bool = False, weight: str = "", kind: str = "", must: bool = False, number: str = "") -> bool:
+    """Let the server say something, like "the build is done". weight and kind: see butler.tell, for what can wait. number: the server says it once, however often it gets it."""
     try:
         async with httpx.AsyncClient(timeout=60) as http:
-            reply = await http.post(f"{SERVER}/api/from-pc", json={"text": text, "gentle": gentle, "private": private, "weight": weight, "kind": kind}, headers={"x-arcon-pc": token()})
+            reply = await http.post(f"{SERVER}/api/from-pc", json={"text": text, "gentle": gentle, "private": private, "weight": weight, "kind": kind, "must": must, "number": number}, headers={"x-arcon-pc": token()})
             return bool(reply.raise_for_status().json())
     except (httpx.HTTPError, ValueError) as e:
         logger.warning(f"Could not tell the server: {e!r}")
@@ -118,7 +120,8 @@ async def tell_server(text: str, gentle: bool, private: bool = False, weight: st
 
 @router.post("/skill")
 async def skill(request: Request, want: dict = Body()):
-    """Let one ability look at a message. If the server hangs up, because the user talks on, it is stopped."""
+    """Let one ability look at a message. If the server hangs up, because the user talks on, it is stopped, unless it is changing
+    something already: see runner.py."""
     for old in [name for name, c in _calls.items() if time.monotonic() - c.used > KEEP]:
         del _calls[old]
     call = _calls.setdefault(want["call"], Call({}))
@@ -131,12 +134,12 @@ async def skill(request: Request, want: dict = Body()):
     for_server.set(True)
     turns = [tuple(t) for t in want["turns"]]
 
-    async def do() -> tuple[str, str, str, list[str]]:
-        with seeing_before() as was:
+    async def do() -> tuple[str, str, str, list[str], runner.Scope]:
+        with seeing_before() as was, runner.request(want.get("number", "")) as scope:
             if "act" in want:  # the server has read it already
                 say, note = await able.act(want["act"], turns)
-                return say, "", note, was
-            return *(await able.handle(turns, want["sure"])), was
+                return say, "", note, was, scope
+            return *(await able.handle(turns, want["sure"])), was, scope
 
     work = asyncio.create_task(do())
     gone = asyncio.create_task(request.receive())
@@ -145,17 +148,31 @@ async def skill(request: Request, want: dict = Body()):
         if not work.done():
             logger.info(f"{want['skill']}: the server no longer wants this")
             return {}
-        say, rest, note, was = work.result()
+        say, rest, note, was, scope = work.result()
     finally:
         work.cancel()
         gone.cancel()
     answer = {"before": was, "say": say, "rest": rest, "note": note, "asked": bool(able.asked), "hide": bool(getattr(able, "hide", False)), "choices": board.choices(able), "long": bool(getattr(able, "long", False))}
+    if scope.result:
+        answer |= {"how": scope.result.how, "checked": scope.result.checked, "undo": scope.can_undo}
     if hasattr(able, "hide"):
         able.hide = False
     if want["skill"] == "Reader":
         answer["reader"] = {"aloud": able.aloud, "at": able.at, "wanted": able.wanted}
         able.wanted = False
     return answer
+
+
+@router.post("/job")
+async def job(number: str = Body(embed=True)) -> dict:
+    """What became of something the server asked for, when the connection broke or the server was restarted."""
+    came = await runner.settle(number)
+    return {"say": came.say, "note": came[1], "how": came.how, "checked": came.checked}
+
+
+@router.post("/undo")
+async def undo(number: str = Body(embed=True)) -> bool | None:
+    return await runner.undo_number(number)
 
 
 @router.post("/hear")
@@ -171,7 +188,7 @@ async def hear(request: Request):
         parts, _ = model.transcribe(heard, **want)
         return [{"text": p.text, "no_speech_prob": p.no_speech_prob, "avg_logprob": p.avg_logprob, "start": p.start, "end": p.end} for p in parts]
 
-    return await asyncio.to_thread(listen)
+    return await asyncio.to_thread(card.first, listen)
 
 
 @router.post("/awake")

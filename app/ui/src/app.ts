@@ -5,6 +5,7 @@
  * finished steps, and a question that waits. From that, view() decides what is drawn; web.ts draws it.
  */
 import { resolveOrbState, type HudPhase } from '../../../voice-test/web/src/orbStates';
+import { Spoken } from '../../../voice-test/web/src/spoken';
 import { Line, type Message } from './line';
 import { Web, clamp, type Nerve, type View } from './web';
 
@@ -207,11 +208,18 @@ function answer(text: string) {
   }
 }
 
+/** The words as they are heard. The caption then needs no guess of its own. */
+const voiced = new Spoken((text) => {
+  answer(text);
+  if (line.spoken && cap?.who === 'arcon') { cap.rate = 1e6; if (cap.from > now()) cap.from = now(); }
+}, () => line.spoken);
+
 function hear({ type, data }: Message) {
   const at = now();
   switch (type) {
     case 'user-started-speaking':
       talking = true;
+      if (!deaf()) voiced.drop();
       if (!deaf()) { if (phase !== 'listening' || at > bigUntil) wakeAt = at; phase = 'listening'; if (cap?.who === 'arcon' && !cap.buttons.length) cap = null; }
       break;
     case 'user-stopped-speaking':
@@ -222,13 +230,14 @@ function hear({ type, data }: Message) {
       if (data.final) held = `${held} ${data.text.trim()}`.trim();
       else if (!deaf()) caption('you', data.text.trim(), { until: now() + 6000 }); // the words as they are being heard
       break;
-    case 'bot-llm-text': answer(data.text ?? ''); break;
-    case 'bot-llm-stopped': if (!line.spoken) { doneAt = at; phase = 'listening'; } break;
+    case 'bot-llm-text': voiced.write(data.text ?? ''); break;
+    case 'bot-llm-stopped': voiced.ended(); if (!line.spoken) { doneAt = at; phase = 'listening'; } break;
     case 'bot-started-speaking':
       phase = 'speaking';
       if (cap?.who === 'arcon' && cap.from > at) cap.from = at;
       break;
     case 'bot-stopped-speaking':
+      voiced.flush();
       if (fresh && at < thinkingUntil && cap?.who === 'you') { phase = 'thinking'; break; } // that was only "One moment"
       phase = 'listening';
       doneAt = talked = at;
@@ -243,8 +252,10 @@ function hear({ type, data }: Message) {
 
 function news(data: any) {
   const at = now();
+  if (data.captions) voiced.able = true;
+  if (data.words) { voiced.words(data.words); return; }
   if (typeof data.meant === 'boolean') {
-    if (data.meant) { if (held) you(held, data.again); } else { if (cap?.who === 'you') cap = null; phase = 'listening'; bigUntil = 0; }
+    if (data.meant) { voiced.begin(); if (held) you(held, data.again); } else { if (cap?.who === 'you') cap = null; phase = 'listening'; bigUntil = 0; }
     if (data.stranger) caption('note', "I heard a voice I don't know.", { small: true });
     held = '';
   }

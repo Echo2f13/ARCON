@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta
 from loguru import logger
 
 import calc
+import pagefile
 import skills
 import vault
 from reminders import clock_words, day_words
@@ -90,6 +91,9 @@ def much(amount: float, unit: str) -> str:
     return f"{calc.spoken(amount)} {unit}".strip()
 
 
+pagefile.card("Counts", ("log", "undo", "correct"), "keeps count of things")
+
+
 class Counts(Skill):
     SHAPE = shape(do=str, name=str, amount=float, unit=str, note=str, span=str)
 
@@ -119,7 +123,7 @@ class Counts(Skill):
 
     def _append(self, entry: Entry):
         text = (vault.read(vault.page(vault.COUNTS)) or TITLE).rstrip()
-        vault.write(vault.page(vault.COUNTS), text + ("\n" if LINE.match(text.splitlines()[-1]) else "\n\n") + entry.line() + "\n")
+        pagefile.write(vault.page(vault.COUNTS), text + ("\n" if LINE.match(text.splitlines()[-1]) else "\n\n") + entry.line() + "\n")
 
     def _change(self, old: Entry, new: Entry | None):
         """Put another entry in the place of one on the page, or none."""
@@ -130,7 +134,7 @@ class Counts(Skill):
                 skills.before(f"it was: {lines[n][2:]}")
                 lines[n : n + 1] = [new.line()] if new else []
                 break
-        vault.write(vault.page(vault.COUNTS), "\n".join(lines) + "\n")
+        pagefile.write(vault.page(vault.COUNTS), "\n".join(lines) + "\n")
 
     def _act(self, want: dict) -> str:
         do, now, all_ = want["do"], datetime.now(), entries()

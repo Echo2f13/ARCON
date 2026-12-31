@@ -193,6 +193,13 @@ def goes_dark(minutes: int):
 # -- through the Settings app ----------------------------------------------------------------------
 
 
+def dark_after() -> tuple[int, int] | None:
+    """After how many minutes the screen goes dark, plugged in and on battery."""
+    said = subprocess.run(["powercfg", "/query", "SCHEME_CURRENT", "SUB_VIDEO", "VIDEOIDLE"], creationflags=NO_WINDOW, timeout=5, capture_output=True, text=True, errors="replace").stdout
+    found = re.findall(r"0x([0-9a-f]{8})\s*$", said, re.M | re.I)[-2:]
+    return tuple(int(x, 16) // 60 for x in found) if len(found) == 2 else None
+
+
 def _settings() -> apps.Window | None:
     return next((x for x in apps.windows() if x.exe.lower() in ("applicationframehost", "systemsettings") and re.fullmatch(r"settings|einstellungen", x.title, re.I)), None)
 

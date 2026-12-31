@@ -19,8 +19,10 @@ from pathlib import Path
 from loguru import logger
 
 import apps
+import runner
 import skills
 from lookup import find, web
+from runner import How, Result
 from skills import Skill, Turns, bare, on_com, shape
 from spotify_window import fits, named, open_page, play
 
@@ -190,11 +192,13 @@ async def in_order(player, do: str, mode: str) -> str:
     """Shuffle on or off; repeat this song, the whole list, or nothing."""
     if do == "shuffle":
         on = mode != "off"
+        runner.about_to("shuffle", player.get_playback_info().is_shuffle_active, on)
         done = await player.try_change_shuffle_active_async(on)
         return ("Shuffle is on." if on else "Shuffle is off, it plays in order.") if done else "That player doesn't let me shuffle."
     from winrt.windows.media import MediaPlaybackAutoRepeatMode as Repeat
 
     wanted = {"off": Repeat.NONE, "list": Repeat.LIST}.get(mode, Repeat.TRACK)
+    runner.about_to("repeat", "", int(wanted))
     if not await player.try_change_auto_repeat_mode_async(wanted):
         return "That player doesn't let me repeat."
     title, artist = await song(player)
@@ -238,14 +242,17 @@ def _speaker():
     return AudioUtilities.GetSpeakers().EndpointVolume
 
 
-def _sound_of(browsers: bool = False) -> list:
-    """The sound controls of programs that are making sound now, not of ARCON itself."""
+OWN = "arcon"  # ARCON.exe, the window that ARCON speaks through
+
+
+def _sound_of(browsers: bool = False, own: bool = False) -> list:
+    """The sound controls of programs that are making sound now. ARCON itself only with own: its level is the user's to set."""
     from pycaw.pycaw import AudioUtilities
 
     found = []
     for session in AudioUtilities.GetAllSessions():
         name = session.Process.name().lower().removesuffix(".exe") if session.Process else ""
-        if name and not name.startswith("python") and (browsers or name not in apps.BROWSERS):
+        if name and not name.startswith("python") and (own or name != OWN) and (browsers or name not in apps.BROWSERS):
             found.append((name, session.State == 1, session.SimpleAudioVolume))
     return found
 
@@ -264,6 +271,44 @@ def set_volume(level: int):
 
 def set_mute(on: bool):
     _speaker().SetMute(int(on), None)
+
+
+async def _loud_as(change: dict) -> bool | None:
+    level, mute = await on_com(get_volume)
+    now = mute if change["key"] == "mute" else level
+    near = lambda x: x is not None and abs(now - x) <= 1 and (change["key"] != "mute" or now == x)  # noqa: E731
+    return True if near(change["now"]) else False if near(change["was"]) else None
+
+
+async def _as_loud_as_before(change: dict) -> bool:
+    if await _loud_as(change) is not True:
+        return False
+    await on_com(set_mute if change["key"] == "mute" else set_volume, change["was"])
+    return True
+
+
+runner.card(
+    ability="Music", does=("volume", "louder", "quieter", "mute", "unmute"), can="sets how loud the PC is, or one program on it", limits="only the PC's own speakers and headphones",
+    where="pc", risk="undo", within=12, look=_loud_as, undo=_as_loud_as_before,
+)  # fmt: skip
+
+
+async def _plays_so(change: dict) -> bool | None:
+    """Whether the player is as it was told to be. Not every player says."""
+    found = await players()
+    if change["key"] == "playing":
+        return any(map(playing, found)) == change["now"]
+    if not found:
+        return None
+    about = found[0].get_playback_info()
+    now = about.is_shuffle_active if change["key"] == "shuffle" else about.auto_repeat_mode
+    return None if now is None else (bool(now) if change["key"] == "shuffle" else int(now)) == change["now"]
+
+
+runner.card(
+    ability="Music", does=("pause", "resume", "shuffle", "repeat"), can="controls what is playing", limits="only players that tell Windows what they play", where="pc", risk="undo", within=12,
+    look=_plays_so, check=True, failed="I told the player, but it didn't do it.",
+)  # fmt: skip
 
 
 class Duck:
@@ -311,11 +356,17 @@ class Duck:
         if not self._was:
             return
         try:
-            for name, _, sound in _sound_of():
+            left = dict(self._was)
+            for name, _, sound in _sound_of(own=True):  # an older version turned ARCON down as well
                 if name in self._was:
-                    sound.SetMasterVolume(self._was[name], None)
-            self._was = {}
-            SAVED.unlink(missing_ok=True)
+                    if abs(sound.GetMasterVolume() - self._was[name] * 0.2) < 0.02:  # otherwise the user moved it meanwhile
+                        sound.SetMasterVolume(self._was[name], None)
+                    left.pop(name, None)
+            self._was = left  # a closed program gets its level back when it is there again: Windows remembers the low one
+            if left:
+                SAVED.write_text(json.dumps(left), encoding="utf-8")
+            else:
+                SAVED.unlink(missing_ok=True)
         except Exception as e:
             logger.warning(f"Could not turn the music back up: {e!r}")
 
@@ -375,14 +426,14 @@ def one_program(name: str, do: str, level: int, step: int, others: bool = False,
     if re.fullmatch(r"(?:the |my )?(?:web ?)?browser", name.strip(), re.I):
         name = Path(apps.default_browser() or "chrome").stem
     name = re.sub(r"^(the|my) | (app|program|window|tab)$", "", name.strip(), flags=re.I)
-    sessions = [(exe, s) for exe, _, s in _sound_of(browsers=True)]
+    sessions = [(exe, s) for exe, _, s in _sound_of(browsers=True, own=not others)]
     short = re.sub(r"^(google|microsoft|mozilla) ", "", name, flags=re.I)
     known = {exe: max(likeness(exe, short), likeness(CALLED.get(exe, exe), short)) for exe, _ in sessions}
     best = max(known.values(), default=0)
     that = {exe for exe, sure in known.items() if sure == best} if best > 0.7 else set()
     if not that and not others:
         return f"{name[:1].upper() + name[1:]} isn't making any sound right now, so I can't change it."
-    mine = _own_window()
+    mine = OWN if OWN in that else _own_window()
     chosen = [(exe, s) for exe, s in sessions if (exe not in that and exe != mine if others else exe in that)]
     if not others and mine in that and (do == "mute" or do == "volume" and level == 0):
         return f"I speak through {CALLED.get(mine, mine.capitalize())} myself, so you wouldn't hear me any more. Shall I turn the whole PC down instead?"
@@ -414,7 +465,7 @@ def one_program(name: str, do: str, level: int, step: int, others: bool = False,
     return f"{what} is at {round(now * 100)} percent."
 
 
-CALLED = {"msedge": "Edge", "chrome": "Chrome", "code": "VS Code", "vlc": "VLC", "ms-teams": "Teams", "potplayermini64": "PotPlayer", "whatsapp.root": "WhatsApp", "obs64": "OBS", "applemusic": "Apple Music", "valorant-win64-shipping": "Valorant"}
+CALLED = {"arcon": "ARCON", "msedge": "Edge", "chrome": "Chrome", "code": "VS Code", "vlc": "VLC", "ms-teams": "Teams", "potplayermini64": "PotPlayer", "whatsapp.root": "WhatsApp", "obs64": "OBS", "applemusic": "Apple Music", "valorant-win64-shipping": "Valorant"}
 
 
 # -- Spotify -------------------------------------------------------------------------------------
@@ -554,7 +605,20 @@ class Music(Skill):
 
     async def _do(self, want: dict, turns: Turns) -> tuple[str, str]:
         logger.info(f"Music: {want}")
-        return await self._act(want | {"heard": turns[-1][1] if turns else ""}), ""
+        came = await self._act(want | {"heard": turns[-1][1] if turns else ""})
+        return came if isinstance(came, Result) else (came, "")
+
+    @staticmethod
+    async def _to(level: int, was: int) -> Result:
+        """Set the volume and look whether it is there."""
+        skills.before(f"the volume was {was}")
+        runner.about_to("volume", was, level)
+        for _ in range(2):
+            await on_com(set_volume, level)
+            now, mute = await on_com(get_volume)
+            if abs(now - level) <= 1:
+                return Result(f"Volume at {level} percent" + (", but it's still muted." if mute and level else "."), how=How.NOT_DONE if mute and level else How.DONE)
+        return Result(f"I couldn't set the volume to {level} percent. It is at {now}.", how=How.NOT_DONE)
 
     async def _act(self, want: dict) -> str:
         do = want["do"]
@@ -568,27 +632,25 @@ class Music(Skill):
         if do == "volume":
             if want.get("music") and await on_com(change_music, None, want["level"]) is not None:
                 return f"Music at {want['level']} percent."
-            skills.before(f"the volume was {(await on_com(get_volume))[0]}")
-            await on_com(set_volume, want["level"])
-            return f"Volume at {want['level']} percent."
+            return await self._to(want["level"], (await on_com(get_volume))[0])
         if do in ("louder", "quieter"):
             step = want.get("size", 10) * (1 if do == "louder" else -1)
             if want.get("music") and (now := await on_com(change_music, step, None)) is not None:
                 return f"Music at {now} percent."
             level, _ = await on_com(get_volume)
-            skills.before(f"the volume was {level}")
-            level = max(round(moved(level, step)), min(level, 1))
-            await on_com(set_volume, level)
-            return f"Volume at {level} percent."
+            return await self._to(min(max(round(moved(level, step)), min(level, 1)), 100), level)
         if do in ("mute", "unmute"):
+            runner.about_to("mute", (await on_com(get_volume))[1], do == "mute")
             await on_com(set_mute, do == "mute")
+            if (await on_com(get_volume))[1] != (do == "mute"):
+                return Result("I couldn't mute it." if do == "mute" else "I couldn't turn the sound back on.", how=How.NOT_DONE)
             if do == "unmute":
                 import rough
 
                 rough.book.settled("unmute")
             if do == "unmute" and await on_com(unhush):
-                return "Everything has sound again."
-            return "Muted." if do == "mute" else "Sound is back on."
+                return Result("Everything has sound again.")
+            return Result("Muted." if do == "mute" else "Sound is back on.")
         if do == "level":
             level, mute = await on_com(get_volume)
             if re.search(r"\b(?:is|are) (?:it|the (?:sound|volume|pc)|everything|we|you) (?:still )?(?:muted|on mute|silent|off)\b", want.get("heard", ""), re.I):
@@ -608,6 +670,7 @@ class Music(Skill):
             return await in_order(found[0], do, want.get("mode", ""))
         if do == "pause":
             active = [p for p in found if playing(p)]
+            runner.about_to("playing", True, False)
             for player in active:
                 await player.try_pause_async()
             return "Paused." if active else "Nothing is playing."
@@ -615,6 +678,7 @@ class Music(Skill):
             if playing(found[0]):
                 return "It's already playing."
             title, artist = await song(found[0])
+            runner.about_to("playing", False, True)
             return f"Playing {named(title, artist)}." if await found[0].try_play_async() else "I couldn't resume it."
         old = await song(found[0])
         if old[0]:
@@ -623,7 +687,9 @@ class Music(Skill):
         if not done:
             return "That player doesn't let me skip."
         new = await self._changed(found[0].source_app_user_model_id, old, 2.5)
-        return f"{named(*new)}." if new else "Skipped." if do == "next" else "Going back."
+        if new:
+            return f"{named(*new)}."
+        return Result("I pressed next, but I don't see another song yet." if do == "next" else "Going back.", how=How.CANNOT_TELL)
 
     async def _changed(self, player: str, old: tuple[str, str], seconds: float) -> tuple[str, str] | None:
         """The song that is playing now, once it is another one."""
@@ -709,4 +775,4 @@ class Music(Skill):
             return f"I couldn't find {words}."
         logger.info(f"Playing {video}")
         await asyncio.to_thread(apps.launch, video)
-        return f"{before}Playing {named(video.name, '')} on YouTube."
+        return f"{before}Here is {named(video.name, '')} on YouTube."

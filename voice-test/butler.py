@@ -5,16 +5,22 @@
            call when nobody talks. If they are away for a while, the phone gets it as a notification; at night it waits
     later  small talk: only told together with something else, or when they ask what is new
 
+Everything that ARCON says unasked goes through this one queue, except a reminder, which rings at its minute: speak_up() for what
+the user is waiting for, tell() for the rest. Each piece has a number, so it is told once, also when two machines know about it,
+and it is on the disk until it was told, so a restart loses nothing.
+
 Never in the middle of a game, a film, a meeting, or a sentence. Several things are told together. "What did I miss?" tells
 everything again, and "don't tell me about visitors" switches one kind off.
 """
 
 import asyncio
 import json
+import os
 import random
 import re
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from loguru import logger
@@ -24,7 +30,7 @@ import vault
 from reminders import clock_words, length_words
 from skills import Skill, Turns, bare, shape
 
-STATE = vault.STATE / "butler.json"
+STATE = Path(os.environ.get("ARCON_BUTLER") or vault.STATE / "butler.json")
 PAUSE = 4  # seconds without the keyboard and mouse that are a quiet moment
 THERE = 150  # after so many seconds they are probably not at the PC any more
 CALM = 7  # seconds of silence in a call
@@ -34,6 +40,7 @@ DAY = (8, 23)  # the hours in which the phone may get what is not urgent
 KINDS = {
     "visitors": "visitors on your website", "server": "your home server", "applications": "your job applications", "battery": "batteries", "breaks": "breaks and late nights", "disk": "full disks",
     "welcome": "good mornings by myself", "claude": "Claude", "tasks": "tasks that are left over", "weather": "rain that is coming", "week": "the week on Sunday evening",
+    "messages": "new messages",
 }  # fmt: skip
 
 calls: list = []  # the open calls; server.py puts its own list here
@@ -88,13 +95,83 @@ def _done(items: list[dict]):
     for item in items:
         _told[item["kind"]] = time.monotonic()
     gone = {i["id"] for i in items}
-    kept.set(waiting=[i for i in kept.get("waiting", []) if i["id"] not in gone], told=[*kept.get("told", []), *({"text": i["text"], "at": i["at"], "kind": i["kind"], "private": i["private"]} for i in items)][-40:])
+    kept.set(waiting=[i for i in kept.get("waiting", []) if i["id"] not in gone], numbers=[*kept.get("numbers", []), *gone][-200:], told=[*kept.get("told", []), *({"text": i["text"], "at": i["at"], "kind": i["kind"], "private": i["private"]} for i in items)][-40:])
 
 
-async def tell(text: str, weight: str = "soon", kind: str = "", private: bool = False, parts: list | None = None, join: Callable[[list], str] | None = None, lasts: float = 14 * 3600):
-    """Something worth a word. parts and join: more of the same kind before it is told becomes one sentence. lasts: seconds until it is old news."""
-    if kind in kept.get("off", []):
+def new_number() -> str:
+    return f"{time.time():.3f} {random.random():.4f}"
+
+
+def known(number: str) -> bool:
+    """Whether it was told already, or waits."""
+    return number in kept.get("numbers", []) or any(i["id"] == number for i in kept.get("waiting", []))
+
+
+async def pass_on(item: dict) -> bool:
+    """Give it to the user's other machine, if that one does the talking. server.py puts its own here."""
+    return False
+
+
+async def barred() -> str:
+    """Why nothing but the urgent may be said right now: "game", "film", "call" (another program uses the microphone) or "night"."""
+    if in_call(time.monotonic()):
+        return ""  # they are talking to ARCON
+    pc, now = await around(), datetime.now()
+    if pc and pc["idle"] < THERE or pc and pc.get("full"):
+        return pc.get("full") or ("call" if pc.get("others") else "")
+    return "" if DAY[0] <= now.hour < DAY[1] else "night"
+
+
+async def speak_up(text: str, gentle: bool = False, private: bool = False, must: bool = False, number: str = "") -> bool:
+    """Say what the user waits for, like "the build is done": at once, or right after the game, the film, the meeting or the night.
+
+    must: they asked for exactly this moment, so it does not wait. True once it is told, or safely in the queue."""
+    if number and known(number):
+        return True
+    item = {"id": number or new_number(), "text": text, "kind": "", "weight": "soon", "private": private, "at": time.time(), "until": time.time() + 14 * 3600, "parts": []}
+    if await pass_on(item | {"gentle": gentle, "must": must}):
+        return True
+    why = "" if must else await barred()
+    kept.set(waiting=[*kept.get("waiting", []), item | {"saying": not why}][-30:])
+    if why:
+        logger.info(f"Something to tell waits: {why}")
+        return True
+    told = await now_or_later(text, gentle, private)
+    if told:
+        _done([item])
+    else:
+        settle([item["id"]])
+    return True
+
+
+def passed(number: str):
+    """The other machine tells it."""
+    kept.set(waiting=[i for i in kept.get("waiting", []) if i["id"] != number])
+
+
+def settle(numbers: list[str]):
+    """They were not told after all, so they wait like the others."""
+    kept.set(waiting=[i | {"saying": False} if i["id"] in numbers else i for i in kept.get("waiting", [])])
+
+
+async def now_or_later(text: str, gentle: bool, private: bool) -> bool:
+    """Say it now, wherever they can be reached. server.py puts its own here."""
+    return False
+
+
+def after_restart():
+    """What was being said when ARCON stopped was probably heard. "What did I miss?" still tells it, but it is not said twice."""
+    if cut := [i for i in kept.get("waiting", []) if i.get("saying")]:
+        _done(cut)
+
+
+async def tell(text: str, weight: str = "soon", kind: str = "", private: bool = False, parts: list | None = None, join: Callable[[list], str] | None = None, lasts: float = 14 * 3600, number: str = ""):
+    """Something worth a word. parts and join: more of the same kind before it is told becomes one sentence. lasts: seconds until it is old news.
+    number: if another machine passed it on."""
+    if kind in kept.get("off", []) or number and known(number):
         return
+    if kind == "messages":  # old after three minutes, and nothing for the phone, which has its own notification
+        lasts = min(lasts, 180)
     waiting = kept.get("waiting", [])
     if join:
         _joins[kind] = join
@@ -105,7 +182,7 @@ async def tell(text: str, weight: str = "soon", kind: str = "", private: bool = 
             return
     if any(i["text"] == text for i in waiting):
         return
-    item = {"id": f"{time.time():.3f} {random.random():.4f}", "text": text, "kind": kind, "weight": weight, "private": private, "at": time.time(), "until": time.time() + lasts, "parts": parts or []}
+    item = {"id": number or new_number(), "text": text, "kind": kind, "weight": weight, "private": private, "at": time.time(), "until": time.time() + lasts, "parts": parts or []}
     kept.set(waiting=[*waiting, item][-30:])
     if weight == "now" and await urgent(text, private):
         _done([item])
@@ -161,23 +238,38 @@ class Watch:
         waiting = [i for i in kept.get("waiting", []) if i["until"] > now.timestamp()]
         if len(waiting) != len(kept.get("waiting", [])):
             kept.set(waiting=waiting)
+        waiting = [i for i in waiting if not i.get("saying")]
         real = [i for i in waiting if i["weight"] != "later"]
         if not where or not real:
             return []
         if where == "here":
-            return waiting if time.monotonic() - self.last > APART or any(i["weight"] == "now" for i in real) else []
+            if time.monotonic() - self.last > APART or any(i["weight"] == "now" for i in real):
+                return waiting
+            return [i for i in real if i["kind"] == "messages"]
         ready = [i for i in real if now.timestamp() - i["at"] > TO_PHONE or i["weight"] == "now"]
         return ready if DAY[0] <= now.hour < DAY[1] or any(i["weight"] == "now" for i in ready) else []
 
     async def look(self, now: datetime | None = None):
         if not kept.get("waiting", []) or kept.get("hold", 0) > time.time():
             return
-        where = await moment(await around())
-        if items := self.due(where, now or datetime.now()):
+        pc = await around()
+        where = await moment(pc)
+        items = self.due(where, now or datetime.now())
+        if not in_call(time.monotonic()) and not (pc or {}).get("ears"):  # without a talk or earphones the user reads them on the screen
+            items = [i for i in items if i["kind"] != "messages"]
+        if items:
             text = words(items)
-            if await say(text, where, any(i["private"] for i in items)):
-                self.last = time.monotonic()
-                _done(items)
+            numbers = [i["id"] for i in items]
+            kept.set(waiting=[i | {"saying": True} if i["id"] in numbers else i for i in kept.get("waiting", [])])
+            told = False
+            try:
+                told = await say(text, where, any(i["private"] for i in items))
+            finally:
+                if told:
+                    self.last = time.monotonic()
+                    _done(items)
+                else:
+                    settle(numbers)
 
     async def keep(self, here):
         while True:
@@ -343,6 +435,7 @@ async def notice(here, phone: Callable[[], Awaitable[dict | None]], first: Calla
 
 NEWS = re.compile(r"(?:so |well )?(?:is there |do you have |have you got )?(?:anything|something|what(?:'s| is)|any) (?:new|news)(?: for me| today| with you| here| since \w+(?: \w+)?)?|what did i miss|did i miss (?:anything|something)|(?:is there )?anything (?:i should know|to report|i need to know)(?: about)?|(?:any|what(?:'s| are) the) updates?(?: for me)?|catch me up|(?:give me a |status )report", re.I)
 ABOUT = {
+    "messages": r"(?:new )?messages",
     "visitors": r"visit\w*|people on my (?:web)?site|(?:web)?site traffic", "server": r"(?:home |my )?server|homelab", "applications": r"(?:job )?applications?|companies|jobs", "battery": r"batter(?:y|ies)|charging",
     "breaks": r"breaks?|late nights?|sleep|bed ?time", "disk": r"dis[ck]s?(?: space)?|storage", "welcome": r"good mornings?|greetings?", "claude": r"claude", "weather": r"(?:the )?(?:rain|weather)", "week": r"(?:the |my )?weeks?", "tasks": r"(?:open |unfinished )?tasks?",
 }  # fmt: skip

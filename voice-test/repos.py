@@ -10,17 +10,23 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from loguru import logger
 
 import apps
 import files
 import skills
+import vault
 from notes import joined
+from reminders import clock_words, day_words
 from skills import Skill, Turns, bare, shape
 
+ASKED = Path(os.environ.get("ARCON_CODE_ASKED") or vault.STATE / "code-asked.json")  # when they last asked what is new
+STARTED = time.time()
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # "Optional locks" off: only looking must not get in the way of a git command the user is running.
 QUIET = {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1", "NO_COLOR": "1"}
@@ -61,6 +67,12 @@ class State:
 
 def said(name: str) -> str:
     return re.sub(r"[-_]+", " ", name)
+
+
+def running_old() -> str:
+    """Whether ARCON itself still runs the version from before the last change."""
+    newest = max((f.stat().st_mtime for f in Path(__file__).resolve().parent.glob("*.py")), default=0.0)
+    return "I am still running my version from before the last change; I need a restart for the new one" if newest > STARTED + 5 else ""
 
 
 def repos() -> list[files.Folder]:
@@ -170,6 +182,7 @@ def ago(text: str) -> str:
 
 IN = r"(?: (?:in|on|of|for) (?:the |my )?(?P<name>[\w .'-]{2,40}?)(?: project| repo| repository)?)?"
 PLAIN = [
+    (r"(?:(?:are there |is there |do i have |have there been )?any (?:new )?|what (?:are the )?(?:new )?)?(?:code|git|repo|project) (?:updates?|changes?|news)(?: today| lately| since (?:last time|i last asked))?|what(?:'s| is) new (?:in|with) (?:my |the )?(?:code|projects|repos)|(?:how(?:'s| is) )(?:my |the )?code", "updates"),
     (r"(?:do i have |is there |are there |have i got )?(?:any |some )?(?:uncommitted|unpushed|unsaved|un-?committed)(?: git)? (?:work|changes|files|code|commits)(?: anywhere| left)?(?: in (?:my|any)(?: of my)? (?:projects|repos))?"
      r"|(?:did i )?(?:forget|forgot) to (?:commit|push)(?: anything| something)?", "changes"),
     (r"(?:which|what)(?: ones)?(?: of)? (?:my )?(?:projects|repos|repositories) (?:are|have|need|is)(?: \w+)? (?:a mess|messy|dirty|uncommitted|unfinished|unsaved|open|changes|work|commits|committing|pushing)(?: \w+)?", "changes"),
@@ -219,7 +232,7 @@ Examples:
 "Write a review of that film." -> {"do": "none", "project": "", "when": "", "rest": ""}
 """
     SHAPE = shape(
-        do=("changes", "status", "log", "build", "watch", "prs", "reviews", "issues", "notifications", "web", "none"),
+        do=("changes", "updates", "status", "log", "build", "watch", "prs", "reviews", "issues", "notifications", "web", "none"),
         project=str, when=("", "today", "yesterday", "week", "last week", "month", "last month"), rest=str,
     )  # fmt: skip
 
@@ -252,13 +265,15 @@ Examples:
     async def _do(self, want: dict, turns: Turns) -> tuple[str, str]:
         do, name = want["do"], want.get("project", "")
         logger.info(f"Repos: {do}")
-        if do not in ("changes", "status", "log") and not shutil.which("gh"):
+        if do not in ("changes", "status", "log", "updates") and not shutil.which("gh"):
             return "For that I need GitHub's own program, gh, installed and signed in.", ""
         try:
             if do in ("prs", "reviews", "issues", "notifications"):
                 return await self._mine(do), ""
             if do == "changes":
                 return await self._changes(), ""
+            if do == "updates":
+                return await self._updates(), ""
             if do == "status" and not name and re.search(r"\b(?:everything|all|anything|push(?:ed)?|commit(?:ted)?)\b", want.get("said", ""), re.I):
                 return await self._changes(), ""  # "did I push everything?" is about all of them
             folder = pick(name) if name or do != "log" else None
@@ -271,7 +286,7 @@ Examples:
             return await self._github(do, folder), ""
         except (RuntimeError, TimeoutError, OSError, json.JSONDecodeError) as e:
             logger.warning(f"Git or GitHub failed: {e!r}")
-            return "GitHub didn't answer." if do not in ("changes", "status", "log") else "Git didn't answer.", ""
+            return "GitHub didn't answer." if do not in ("changes", "status", "log", "updates") else "Git didn't answer.", ""
 
     async def _changes(self) -> str:
         found = await asyncio.gather(*(state(f) for f in repos()), return_exceptions=True)
@@ -284,6 +299,42 @@ Examples:
             parts.append(f"{said(s.name)} has {joined(bits)}")
         more = f", and {len(open_work) - 6} more" if len(open_work) > 6 else ""
         return f"{count(len(open_work), 'project')} with open work: " + ", ".join(parts) + more + "."
+
+    async def _updates(self) -> str:
+        """The code: what is new since they last asked, what is not uploaded yet, and what still runs an old version."""
+        now, places = datetime.now(), repos()
+        try:
+            asked = datetime.fromisoformat(json.loads(ASKED.read_text("utf-8"))["at"])
+        except (OSError, ValueError, KeyError):
+            asked = now - timedelta(days=1)
+        logs, states = await asyncio.gather(
+            asyncio.gather(*(output("git", "log", "--all", "--no-merges", "--format=%ct%x09%s", f"--since={asked.isoformat()}", "-n", "50", folder=f.path) for f in places), return_exceptions=True),
+            asyncio.gather(*(state(f) for f in places), return_exceptions=True),
+        )
+        if places and all(isinstance(s, BaseException) for s in states):
+            raise RuntimeError("git does not answer")
+        since = f"since {day_words(asked.date(), now).removeprefix('on ')} at {clock_words(asked)}"
+        new = []
+        for folder, log in zip(places, logs):
+            if isinstance(log, str) and (lines := [line.split("\t", 1) for line in log.splitlines() if "\t" in line and int(line.split("\t", 1)[0]) > asked.timestamp()]):
+                at = datetime.fromtimestamp(int(lines[0][0]))
+                when = clock_words(at) if at.date() == now.date() else f"{day_words(at.date(), now)} at {clock_words(at)}"
+                new.append((at, f"{said(called(folder))} has {count(len(lines), 'new commit')}, the last {'at ' if at.date() == now.date() else ''}{when}: {lines[0][1][:80].rstrip('.')}"))
+        new = [text for _, text in sorted(new, reverse=True)]
+        parts = [". ".join(new[:3]) + (f". And {len(new) - 3} more projects" if len(new) > 3 else "") if new else f"No new commits {since}"]
+        waiting = [s for s in states if isinstance(s, State) and (s.changed or s.ahead)]
+        if waiting:
+            each = [f"{said(s.name)} with {joined([count(s.changed, 'changed file')] * bool(s.changed) + [count(s.ahead, 'commit')] * bool(s.ahead))}" for s in waiting[:4]]
+            parts.append(f"Not uploaded yet: {joined(each)}" + (f", and {len(waiting) - 4} more" if len(waiting) > 4 else ""))
+        else:
+            parts.append("Everything is uploaded")
+        if old := running_old():
+            parts.append(old)
+        if any(isinstance(s, BaseException) for s in states):
+            parts.append(f"I could not look into {joined([said(called(f)) for f, s in zip(places, states) if isinstance(s, BaseException)][:3])}")
+        ASKED.write_text(json.dumps({"at": now.isoformat()}), "utf-8")
+        self.hide = True  # what is in private projects stays here
+        return ". ".join(p[:1].upper() + p[1:] for p in parts) + "."
 
     def _say_state(self, s: State) -> str:
         parts = [f"{said(s.name)} is on branch {said(s.branch)}" if s.branch != "(detached)" else f"{said(s.name)} is on no branch"]

@@ -92,12 +92,51 @@ final class Does {
             case "flip": return Switches.flip(o);
             case "touch": return Touch.order(o);
             case "dark_after": return darkAfter(o);
+            case "alarm": return alarm(o);
             default: return new JSONObject().put("error", "unknown");
         }
     }
 
     private static <T> T the(Class<T> service) { return App.app.getSystemService(service); }
     private static JSONObject done() { return new JSONObject(); }
+
+    // -- alarms: the phone's own Clock app rings, also without ARCON and without a network -------------------
+
+    /** The next alarm of the Clock app itself, or 0. Other apps use the same list for things that never ring. */
+    private static long nextOf(String clock) {
+        android.app.AlarmManager.AlarmClockInfo next = the(android.app.AlarmManager.class).getNextAlarmClock();
+        return next != null && next.getShowIntent() != null && clock.equals(next.getShowIntent().getCreatorPackage()) ? next.getTriggerTime() : 0;
+    }
+
+    /** hour, minute, at (when it rings first), name, days (1 is Sunday). "sure" only if the Clock app has it: its next alarm has changed to this one. */
+    private static JSONObject alarm(JSONObject o) throws JSONException {
+        Intent i = new Intent(android.provider.AlarmClock.ACTION_SET_ALARM);
+        ResolveInfo who = App.app.getPackageManager().resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY);
+        if (who == null) return new JSONObject().put("none", true);
+        String clock = who.activityInfo.packageName;
+        i.setPackage(clock).putExtra(android.provider.AlarmClock.EXTRA_HOUR, o.getInt("hour")).putExtra(android.provider.AlarmClock.EXTRA_MINUTES, o.getInt("minute"))
+            .putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (!o.optString("name").isEmpty()) i.putExtra(android.provider.AlarmClock.EXTRA_MESSAGE, o.getString("name"));
+        JSONArray days = o.optJSONArray("days");
+        if (days != null && days.length() > 0) {
+            java.util.ArrayList<Integer> all = new java.util.ArrayList<>();
+            for (int n = 0; n < days.length(); n++) all.add(days.getInt(n));
+            i.putExtra(android.provider.AlarmClock.EXTRA_DAYS, all);
+        }
+        long before = nextOf(clock), at = o.getLong("at");
+        try { App.app.startActivity(i); } catch (RuntimeException e) {
+            Log.w("ARCON", "The Clock app did not take the alarm: " + e.getClass().getSimpleName());
+            return new JSONObject().put("none", true);
+        }
+        boolean sure = false;
+        for (int n = 0; n < 50 && !sure; n++) {
+            android.os.SystemClock.sleep(100);
+            long now = nextOf(clock), early = at - now; // Xiaomi's lists it an hour and a quarter of an hour before as well
+            sure = now != before && (early == 0 || early == 15 * 60_000L || early == 60 * 60_000L);
+        }
+        Log.i("ARCON", "Alarm given to the Clock app, " + (sure ? "and it is there" : "but not seen"));
+        return new JSONObject().put("sure", sure);
+    }
 
     // -- opening things --------------------------------------------------------------------------------------
 
@@ -140,7 +179,7 @@ final class Does {
         JSONObject last = new JSONObject().put("none", true);
         for (int n = 0; n < actions.length() && last.has("none"); n++) {
             String action = actions.getString(n);
-            boolean ours = action.equals(Intent.ACTION_VIEW) || action.equals(Intent.ACTION_DIAL) || action.equals(Intent.ACTION_SENDTO) || action.startsWith("android.settings.") || action.startsWith("android.media.action.");
+            boolean ours = action.equals(Intent.ACTION_VIEW) || action.equals(Intent.ACTION_DIAL) || action.equals(Intent.ACTION_SENDTO) || action.equals(android.provider.AlarmClock.ACTION_SHOW_ALARMS) || action.startsWith("android.settings.") || action.startsWith("android.media.action.");
             if (!ours) continue;
             Intent i = new Intent(action);
             if (o.has("url")) {

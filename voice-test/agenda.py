@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta
 
 from loguru import logger
 
+import pagefile
 import skills
 import vault
 from reminders import clock_words, day_words, length_words
@@ -171,7 +172,7 @@ class Book:
             lines.append(new.line())
         if old and new:  # it keeps its number
             self._numbers[new.name, new.line()] = self.number(old)
-        vault.write(vault.page(PAGE), "\n".join(lines) + "\n")
+        pagefile.write(vault.page(PAGE), "\n".join(lines) + "\n")
 
     def between(self, start: datetime, end: datetime) -> list[Event]:
         return sorted((event for entry in self.entries() for event in entry.on(start, end)), key=lambda e: (e.start, not e.all_day, e.name))
@@ -233,6 +234,9 @@ def joined(items: list[str]) -> str:
 
 
 EVERYTHING = re.compile(r"\b(everything|all (?:of it|my|the)|whole day|entire day|clear my)\b", re.I)
+
+
+pagefile.card("Agenda", ("add", "change", "cancel"), "keeps the user's own calendar", "cannot change the calendar on their phone")
 
 
 class Agenda(Skill):

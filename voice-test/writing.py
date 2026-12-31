@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 from loguru import logger
 
+import pagefile
 import research
 import skills
 import vault
@@ -95,6 +96,9 @@ def wanted(what: str, now: int = 0) -> tuple[int, int]:
     if re.search(r"\b(\w+er|(more|less|too) \w+|formal\w*|casual\w*|polite\w*|funny|serious|friendly|simple)\b", what, re.I) and not re.search(r"\b(add|include|mention|put in|also|paragraph|sentence|line)\b", what, re.I):
         return round(now * 0.6), max(round(now * 1.4), now + 8)  # another tone is not another length
     return 0, 0
+
+
+pagefile.card("Writing", ("new", "change", "continue", "save"), "writes letters, texts and small programs", "asks nobody whether the facts in it are right", within=200, undo=False)
 
 
 class Writing(Skill):
@@ -223,7 +227,7 @@ class Writing(Skill):
         return await self._keep(text, format_, "Done")
 
     def _keep_page(self, text: str):
-        vault.write(self._file, text.rstrip() + "\n")
+        pagefile.write(self._file, text.rstrip() + "\n")
 
     async def _keep_program(self, text: str, how: str) -> str:
         """The page in the notes, and the program itself as a file that can be used."""

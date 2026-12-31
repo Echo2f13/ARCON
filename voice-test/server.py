@@ -96,18 +96,28 @@ import handy
 import glance
 import applications
 import butler
+import captions
+import card
+import catchup
 import coach
+import alerts
+import announce
+import outside
+import settings
+import comingpage
 import council
 import selfcheck
 import week
 import wordbook
 import homelab
 import keeper
+import label
 import locked
 import lookup
 import manner
 import moments
 import routines
+import runner
 import music
 import names
 import phone
@@ -122,6 +132,7 @@ import swift
 import tasks
 import tidy
 import tongues
+import unchecked  # noqa: F401 (why some actions have no look)
 import voiceprint
 import wake
 import writing
@@ -155,7 +166,7 @@ from music import Music, duck
 from news import News
 from notes import Notes
 from obs import Recorder, put_back
-from pc import Computer, gauges
+from pc import Computer, full_screen, gauges
 from phone import Phone
 from papers import Papers
 from places import Places
@@ -283,8 +294,8 @@ _create_batch = kokoro_tts.Kokoro._create_batch
 
 def _on_voice_thread(*args, **kwargs):
     if threading.current_thread().name.startswith("voice"):
-        return _create_batch(*args, **kwargs)
-    return _voice_thread.submit(_create_batch, *args, **kwargs).result()
+        return card.first(_create_batch, *args, **kwargs)
+    return _voice_thread.submit(card.first, _create_batch, *args, **kwargs).result()
 
 
 kokoro_tts.Kokoro._create_batch = _on_voice_thread
@@ -383,7 +394,7 @@ tidier = tidy.Tidier(MAIN_CHAT, tidying)
 
 def kept_private(record: dict) -> bool:
     """Leaves out what was heard before it is known whether it was said to ARCON. The brain logs what was."""
-    return not record["message"].startswith("Transcription: [")
+    return not record["message"].startswith("Transcription: [") and not ("TTS [" in record["message"] and label.CODE.search(record["message"]))
 
 
 logger.remove()
@@ -394,7 +405,7 @@ recorder = Recorder()  # for all calls: a recording goes on when a call ends
 
 
 rough.working = work_desk.busy_with
-places.home_city = lambda: memory.home
+places.home_city = lookup.home = lambda: memory.home
 
 
 def abilities() -> list:
@@ -404,7 +415,7 @@ def abilities() -> list:
     window, papers = Windowing(), Papers()
     talks.on_forget = lambda: setattr(memory, "forgot", True)
     talks.open_now = lambda: {brain.record.stem for brain in calls if brain.record}
-    others = [glance.Glance(lambda: memory.home), talks.Talks(), manner.Manner(), applications.Applications(), homelab.HomeServer(), butler.Butler(), council.Council(), keeper.Keeper(), coach.Coach(), wordbook.Wordbook(), selfcheck.SelfCheck(), week.Week(), Claude(), Browse(), Jam(), Spotify(), Music(), recorder, Computer(), Day(briefing), Agenda(), Routines(), Notes(), Jobs(), Repos(), Research(), Reader(), Screen(), Files(), Filing(), window, Dictation(window), Settings(), Places(), Money(), News(), Counts(), Messages(), Alerts(), Videos(), Documents(), Tongues(), Handy(), papers, Writing(papers), Apps()]
+    others = [glance.Glance(lambda: memory.home), talks.Talks(), manner.Manner(), applications.Applications(), homelab.HomeServer(), butler.Butler(), council.Council(), keeper.Keeper(), coach.Coach(), wordbook.Wordbook(), selfcheck.SelfCheck(), week.Week(), Claude(), Browse(), Jam(), Spotify(), Music(), recorder, Computer(), Day(briefing), Agenda(), Routines(), Notes(), Jobs(), Repos(), Research(), Reader(), Screen(), Files(), Filing(), window, Dictation(window), Settings(), Places(), Money(), News(), Counts(), Messages(), Alerts(), Videos(), Documents(), Tongues(), Handy(), papers, Writing(papers), outside.Outside(), Apps()]
     recorder.question = None  # nobody can answer the last call's question any more
     handset = Phone()
     handset.others = {type(s).__name__: s for s in others}
@@ -488,6 +499,9 @@ class OpenClawBrain(FrameProcessor):
         self._reading: asyncio.Task | None = None
         self.quiet = False  # answer on the screen only
         self._silent = False  # whether the answer being given is not spoken
+        self._typed = False  # whether the newest message was typed
+        self.written: captions.Written | None = None  # for the words on the page
+        self._last_said = -999.0  # when ARCON last stopped talking
         self._did = 0.0  # when the last request was carried out
         self._cut_in = False  # whether ARCON was talking when the user began
         self._spoke = False  # whether the newest message was spoken, not typed
@@ -645,6 +659,7 @@ class OpenClawBrain(FrameProcessor):
                 self.asked_to_wait = False
                 self._said, self._searched, self._space = "", False, False
                 self._silent, typed, self._spoke = self.quiet, not self._spoke, False
+                self._typed = typed
                 newest = turns[-1][1]
                 turns, new = self.talk.take(turns, typed)
                 if new and self.record:
@@ -670,7 +685,7 @@ class OpenClawBrain(FrameProcessor):
             self._bot_talking = True
             self.talk.reply_starts()
         if isinstance(frame, BotStoppedSpeakingFrame):
-            self._bot_talking = False
+            self._bot_talking, self._last_said = False, time.monotonic()
             self.attention.answered()
         if isinstance(frame, UserStoppedSpeakingFrame):
             self._user_talking = False
@@ -696,6 +711,8 @@ class OpenClawBrain(FrameProcessor):
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         if isinstance(frame, (LLMTextFrame, LLMFullResponseStartFrame, LLMFullResponseEndFrame)):
             frame.skip_tts = self._silent
+            if self.written and isinstance(frame, LLMTextFrame) and not self._silent:
+                self.written.add(frame.text)
             if self.record and direction == FrameDirection.DOWNSTREAM:
                 self._line += frame.text if isinstance(frame, LLMTextFrame) else ""
                 if isinstance(frame, LLMFullResponseEndFrame):
@@ -732,6 +749,14 @@ class OpenClawBrain(FrameProcessor):
         context.set_messages(messages)
         return found
 
+    def _thanks_fits(self) -> bool:
+        """Whether there was something to thank for. Whisper likes to write "Thank you." for a noise, so in doubt ARCON says nothing."""
+        if self._typed:  # nobody mishears that
+            return True
+        if time.monotonic() - self._last_said > 45:
+            return False
+        return not (users_voice.known and self._voice_now) or users_voice.fits(self._voice_now, True)
+
     def _stranger(self) -> bool:
         """Whether somebody else is talking, when ARCON answers only the user."""
         if not (users_voice.known and users_voice.only) or self.voices.learning:
@@ -742,6 +767,8 @@ class OpenClawBrain(FrameProcessor):
         if users_voice.fits(self._voice_now, lately):
             if self._voice_now.seconds >= 0.6:
                 self._user_at = time.monotonic()
+            if self._keeps and not self.locked.on and not self._ear and users_voice.add(self._voice_now, f"{date.today()}"):
+                logger.debug("One more sample of the user's voice")
             return False
         return True
 
@@ -985,7 +1012,7 @@ class OpenClawBrain(FrameProcessor):
                     continue  # they speak to the phone, so nothing is guessed for the PC
                 slow = asyncio.get_running_loop().call_later(SLOW, self._ask_for_patience)
                 try:
-                    with skills.seeing_before() as was:
+                    with skills.seeing_before() as was, runner.request(wish=left) as scope:
                         job = asyncio.ensure_future(skill.handle([*turns[:-1], ("user", left)], sure))
                         if type(skill).__name__ in DOERS and skill.knows(left):  # it is being done already, so it is finished even if they talk on
                             self._doing = job
@@ -1010,6 +1037,7 @@ class OpenClawBrain(FrameProcessor):
                     hands.journal.add(f"{left}: {'(private)' if secret else reply}{' (on the phone)' if skill is self.phone else ''}" + (f" [before: {'; '.join(was)}]" if was else ""), kind=hands.kind_of(skill))
                 if reply and reply not in said:
                     await self._tell(f" {reply}" if said else reply)
+                    runner.told(scope.number)
                     if getattr(skill, "hide", False):
                         keep_private(reply)
                         skill.hide, reply = False, "(the user\'s own text, read to them; you do not see it)"
@@ -1129,6 +1157,11 @@ class OpenClawBrain(FrameProcessor):
             wordbook.overheard(text)
             self._answers = text
             if THANKS.fullmatch(text) and not any(s.asked for s in self._skills):
+                if not self._thanks_fits():
+                    logger.info("A thanks for nothing: probably nobody said it")
+                    self.talk.over()
+                    await self.push_frame(LLMFullResponseEndFrame())
+                    return
                 await self._say(manner.thanked())
                 self.news.append(f'The user said: "{text}" You answered that already.')
                 await self.push_frame(LLMFullResponseEndFrame())
@@ -1280,7 +1313,7 @@ class OpenClawBrain(FrameProcessor):
         heard = turns[-1][1]
         for skill in [s for s in self._skills if s.asked]:
             try:
-                with skills.seeing_before() as was:
+                with skills.seeing_before() as was, runner.request(wish=heard):
                     reply, rest, note = await skill.handle(turns)
             except elsewhere.NotHere:
                 reply, rest, note = far.AWAY, "", ""
@@ -1606,6 +1639,8 @@ def spoken_turns(context: LLMContext) -> list[tuple[str, str]]:
 class EdgeTTSService(TTSService):
     """Microsoft Edge's online voices. Free but unofficial, so it may stop working."""
 
+    written: captions.Written | None = None
+
     def __init__(self, voice: str):
         super().__init__(
             push_start_frame=True,
@@ -1618,6 +1653,10 @@ class EdgeTTSService(TTSService):
         return True
 
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        async for frame in captions.with_words(text, self._sound(text, context_id), written=self.written):
+            yield frame
+
+    async def _sound(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
         decoder = av.CodecContext.create("mp3", "r")
         resampler = av.AudioResampler(format="s16", layout="mono", rate=self.sample_rate)
 
@@ -1648,7 +1687,14 @@ class EdgeTTSService(TTSService):
 class OwnVoice(KokoroTTSService):
     """ARCON's voice, which knows only English. Sentences in other languages get a voice of their own."""
 
+    written: captions.Written | None = None
+
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        self._known = USE_GPU and len(text) < roomy.PIECE * 0.7  # whether the first piece of sound is all of it: only long texts are made in several
+        async for frame in captions.with_words(text, self._sound(text, context_id), lambda: self._known, self.written):
+            yield frame
+
+    async def _sound(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
         code, slowly = tongues.language_of(text)
         if code:
             spoken = False
@@ -1667,6 +1713,7 @@ class OwnVoice(KokoroTTSService):
         if sound := swift.said.get(key):
             await self.start_tts_usage_metrics(text)
             await self.stop_ttfb_metrics()
+            self._known = True
             yield TTSAudioRawFrame(sound, 24000, 1, context_id=context_id)
             return
         made, whole = [], False
@@ -1861,6 +1908,8 @@ async def run_session(connection, voice: str, session_key: str, quiet: bool = Fa
     ears.unanswered = lambda: brain.talk.unanswered and not brain.quiet
     ears.my_words = lambda: [*(ANSWERS if any(s.asked for s in brain._skills) else []), *brain.phone.words(), *wordbook.expected(), *names.words()][:36]
     ears.taught = wordbook.book.fix
+    speech = make_tts(voice)
+    speech.written = brain.written = captions.Written()
     worker = PipelineWorker(
         Pipeline(
             [
@@ -1868,8 +1917,9 @@ async def run_session(connection, voice: str, session_key: str, quiet: bool = Fa
                 ears,
                 user,
                 brain,
-                make_tts(voice),
+                speech,
                 transport.output(),
+                captions.Shows(lambda news: brain.tell(news)),
                 assistant,
             ]
         ),
@@ -1908,7 +1958,7 @@ async def run_session(connection, voice: str, session_key: str, quiet: bool = Fa
     @transport.event_handler("on_client_connected")
     async def on_connected(_transport, _client):
         brain.get_ready()
-        brain.tell({"attention": brain.attention.state, "voice": {"known": users_voice.known, "only": users_voice.only}})
+        brain.tell({"captions": True, "attention": brain.attention.state, "voice": {"known": users_voice.known, "only": users_voice.only}})
         if device == "phone":  # the microphone as it is; a file called "phone-cleaned" here goes back to Android's sound for calls
             brain.tell({"clear": not (Path(__file__).parent / "phone-cleaned").exists()})
         if not brain.quiet:
@@ -1986,13 +2036,13 @@ spoken_on: dict[str, str] = {}  # by chat: the device that the brain believes th
 spoken_alone: list[str] = []  # reminders spoken outside a call, for the brain to know next time
 
 
-async def say_reminder(text: str, gentle: bool = False, private: bool = False, ring: bool = False) -> bool:
-    """Speak a due reminder in the call, or through this PC's speakers when there is none."""
+async def say_reminder(text: str, gentle: bool = False, private: bool = False, ring: bool = False, tried: bool = False) -> bool:
+    """Speak a due reminder in the call, or through this PC's speakers when there is none. tried: the server did not take it."""
     if private:
         keep_private(text)
-    if share.for_server.get():
+    if share.for_server.get() and not tried:
         return await share.tell_server(text, gentle, private)  # the server had this PC do something, and this is about it
-    if stand.linked and stand.near and not calls and await share.tell_server(text, gentle, private):
+    if not tried and stand.linked and stand.near and not calls and await share.tell_server(text, gentle, private):
         return True  # the server knows whether a call is open, and reaches the phone
     for brain in reversed(calls):
         if await brain.remind(text, gentle, ring, private):
@@ -2002,7 +2052,15 @@ async def say_reminder(text: str, gentle: bool = False, private: bool = False, r
     text = manner.by_itself(text)
     if text not in notices.waiting:  # it comes again if nobody could be reached
         notices.waiting.append(text)  # they may be away, and read it later
-    aloud, sent = await asyncio.gather(out_loud(text), to_phones(text))
+    pc = await around()
+    if pc and pc["idle"] < butler.THERE:  # they sit at the PC: once is enough
+        aloud = await out_loud(text)
+        sent = 0 if aloud else await to_phones(text)
+    elif ring:  # nobody knows where they are, and a reminder must not be missed
+        aloud, sent = await asyncio.gather(out_loud(text), to_phones(text))
+    else:
+        sent = await to_phones(text)
+        aloud = False if sent else await out_loud(text)
     if aloud or sent:
         how = "said by yourself, aloud" if aloud else "sent to the user's phone as a notification"
         spoken_alone.append(f'At {datetime.now():%I:%M %p} you {how}: "{lookup.without_private(text) if private else text}"')
@@ -2188,11 +2246,38 @@ selfcheck.pc, selfcheck.server = lambda: ON_PC or far.pc.on, lambda: not stand.l
 selfcheck.ears = lambda: "I listen and speak with your PC's graphics card" if fast() else "I listen and speak with the server's processor, a little slower than usual"
 butler.urgent = lambda text, private: say_reminder(text, private=private)
 reminders = Reminders(partial(say_reminder, ring=True))
-skills.speak_up = say_reminder
+skills.speak_up = butler.speak_up
+butler.now_or_later = partial(say_reminder, tried=True)
+
+
+async def pass_on(item: dict) -> bool:
+    """On the PC: the server does the talking, because it knows whether a call is open, and reaches the phone."""
+    for_server = share.for_server.get()
+    if not for_server and not (stand.linked and stand.near and not calls):
+        return False
+    for _ in range(2):  # it has a number, so asking again never says it twice
+        if await share.tell_server(item["text"], item["gentle"], item["private"], must=item["must"], number=item["id"]):
+            return True
+    return False
+
+
+butler.pass_on = pass_on
+
+
+async def tell_message(text: str):
+    """Somebody wrote, on the PC. Only who, and only in a talk or with earphones: see announce.py."""
+    if stand.linked and stand.near and not calls:
+        await share.tell_server(text, True, True, "soon", "messages", number=butler.new_number())
+    else:
+        await butler.tell(text, "soon", "messages", private=True)
 briefing = Briefing(lambda: memory.home, reminders.waiting)
 memory = Memory()
 stand.reminders, stand.say, stand.calls = reminders, say_reminder, calls
 reminders.here = briefing.here = lambda: stand.here
+rough.mine = stand.mine
+if not ON_PC:
+    rough.ready = lambda: reminders.settled.wait()
+catchup.BOOKS["rough"].reload, catchup.BOOKS["words"].reload, catchup.BOOKS["open"].reload = rough.book.read, wordbook.book.read, keeper.ledger.read
 if stand.linked:
     memory.also = standin.FOR_SERVER
 
@@ -2271,17 +2356,19 @@ async def lifespan(_app: FastAPI):
         logger.warning(f"Could not read the memory: {e!r}")
     await warm_brain()
     await learn()
-    jobs = [roomy.watch(lambda: any(time.monotonic() - brain.heard < 120 for brain in calls)), reminders.watch(), keep_learning(), tidier.keep(lambda: max((brain.heard for brain in calls), default=0)), briefing.watch(), rough.keep(), stand.keep(), stand.keep_copies()]
+    butler.after_restart()
+    label.book.tidy()
+    jobs = [roomy.measure(), roomy.watch(lambda: any(time.monotonic() - brain.heard < 120 for brain in calls)), reminders.watch(), keep_learning(), tidier.keep(lambda: max((brain.heard for brain in calls), default=0)), briefing.watch(), rough.keep(), stand.keep(), stand.keep_copies()]
     if VOICES[DEFAULT_VOICE][0] == "kokoro":
         jobs.append(swift.get_ready(kokoro, VOICES[DEFAULT_VOICE][1], wake.speed(), lambda: all(time.monotonic() - brain.heard > 8 for brain in calls)))
     if not stand.linked:
-        jobs.append(reminders.page.keep())  # two ARCONs with the same page would cancel each other's reminders
+        jobs += [reminders.page.keep(), comingpage.keep()]  # two ARCONs with the same page would cancel each other's reminders
     if ON_PC:
         try:
             await eyes
         except Exception as e:
             logger.warning(f"The local model could not look at a picture: {e!r}")
-        jobs += [keep_scanning(), watch_jam(), music.keep_heard()]
+        jobs += [announce.watch.keep(alerts.everything, partial(on_com, settings.earphones), tell_message), keep_scanning(), watch_jam(), music.keep_heard(), card.Games(full_screen).keep()]
         ears, voice = make_stt(), make_tts(DEFAULT_VOICE)  # the ones that are loaded already
         share.abilities, share.gauges, share.recording, share.play = abilities, gauges, lambda: recorder.busy, notify
         share.model, share.voice, share.voice_thread = ears._model, voice._kokoro, _voice_thread
@@ -2349,12 +2436,12 @@ if ON_PC:
 else:
 
     @app.post("/api/from-pc", dependencies=[Depends(share.allowed)])
-    async def from_pc(text: str = Body(), gentle: bool = Body(False), private: bool = Body(False), weight: str = Body(""), kind: str = Body("")) -> bool:
+    async def from_pc(text: str = Body(), gentle: bool = Body(False), private: bool = Body(False), weight: str = Body(""), kind: str = Body(""), must: bool = Body(False), number: str = Body("")) -> bool:
         """The PC has news about something it was asked to do from here. weight: it can wait for a good moment."""
         if weight:
-            await butler.tell(text, weight, kind, private)
+            await butler.tell(text, weight, kind, private, number=number)
             return True
-        return await say_reminder(text, gentle, private)
+        return await butler.speak_up(text, gentle, private, must, number)
 
     app.post("/api/forget-voice", dependencies=[Depends(share.allowed)])(share.forget_voice)
     app.include_router(standin.router)

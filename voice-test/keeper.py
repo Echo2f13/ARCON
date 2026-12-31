@@ -47,6 +47,9 @@ class Ledger:
     listed = -1e9  # when it was read to them last
 
     def __init__(self):
+        self.read()
+
+    def read(self):
         try:
             self.items = json.loads(STATE.read_text(encoding="utf-8"))
         except (OSError, ValueError):

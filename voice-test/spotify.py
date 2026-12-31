@@ -14,6 +14,7 @@ from loguru import logger
 import apps
 import jam
 import music
+from runner import How, Result
 from skills import Skill, Turns, bare, on_com, shape
 from spotify_window import FOR_YOU, add_list, add_song, open_page, play_list, show_queue
 from verdict import content
@@ -211,7 +212,8 @@ Examples:
         logger.info(f"Spotify: {want}")
         if "spotify" not in apps._apps:
             return "I can't find Spotify on this PC.", ""
-        return await self._act(want), ""
+        came = await self._act(want)
+        return came if isinstance(came, Result) else (came, "")
 
     async def _act(self, want: dict) -> str:
         do = want["do"]
@@ -239,7 +241,7 @@ Examples:
             self.question = want | {"list": LATELY}
             return f"I can't find a list with {about}. Should I take {LATELY}, {ABOUT[LATELY]}?"
         if done == "unsure":
-            return "I'm not sure it worked, Spotify didn't take it as usual."
+            return Result("I'm not sure it worked, Spotify didn't take it as usual.", how=How.CANNOT_TELL)
         if do == "play_top":
             return f"Playing {name}, {about}."
         return f"Added {name} to the queue, {about}.{await self._quiet()}"

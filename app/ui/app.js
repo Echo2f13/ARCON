@@ -72,6 +72,82 @@
   ];
   var TOUR_S = DEMO_TOUR.reduce((a, [, d]) => a + d, 0);
 
+  // ../voice-test/web/src/spoken.ts
+  var Spoken = class {
+    /** show adds text to the answer. aloud: whether the voice is on here; without it the text shows as it is written. */
+    constructor(show, aloud) {
+      this.show = show;
+      this.aloud = aloud;
+    }
+    show;
+    aloud;
+    written = "";
+    waiting = [];
+    came = false;
+    late = 0;
+    /** Whether this ARCON sends the words with the sound. An older one does not; then the text shows as it is written. */
+    able = false;
+    /** The user said something new. */
+    begin() {
+      this.drop();
+      this.came = false;
+    }
+    /** The answer as it is being written, some seconds ahead of the voice. */
+    write(text) {
+      if (!this.aloud() || !this.able) this.show(text);
+      else this.written += text;
+    }
+    /** Words of the sound that begins now, with the thousandths of a second until each. */
+    words(list) {
+      if (!this.aloud()) return;
+      if (!this.able) {
+        this.able = true;
+        return;
+      }
+      this.came = true;
+      this.written = "";
+      clearTimeout(this.late);
+      this.flush();
+      for (const [word, after] of list) {
+        if (after < 20) {
+          this.show(`${word} `);
+          continue;
+        }
+        const id = window.setTimeout(() => {
+          this.waiting.shift();
+          this.show(`${word} `);
+        }, after);
+        this.waiting.push([word, id]);
+      }
+    }
+    /** All is written. If no voice comes, for example because it failed, the text is shown anyway. */
+    ended() {
+      clearTimeout(this.late);
+      this.late = window.setTimeout(() => {
+        if (!this.came && this.written) {
+          this.show(this.written);
+          this.written = "";
+        }
+      }, 6e3);
+    }
+    /** The voice has finished: what is still waiting was said. */
+    flush() {
+      const rest = this.waiting;
+      this.waiting = [];
+      for (const [word, id] of rest) {
+        clearTimeout(id);
+        this.show(`${word} `);
+      }
+    }
+    /** The user cut in. */
+    drop() {
+      for (const [, id] of this.waiting) clearTimeout(id);
+      this.waiting = [];
+      this.written = "";
+      clearTimeout(this.late);
+    }
+  };
+
   // ui/src/line.ts
   var Line = class {
     constructor(speaker, heard, lost, test, ears) {
@@ -90,6 +166,10 @@
     mic = null;
     device = "";
     // "phone": what they say without naming a device is for the phone
+    clear;
+    // the phone: how much of the sound was the microphone as it is, in percent
+    locked = false;
+    // the phone is locked, so maybe somebody else holds it: ARCON does only what is fine for anybody
     peer = null;
     room = null;
     // the microphone without the filters that take music for noise, while ARCON listens to a song
@@ -154,12 +234,17 @@
         }
         const answer2 = await fetch("/api/offer", {
           method: "POST",
-          body: JSON.stringify({ sdp: peer.localDescription.sdp, type: "offer", request_data: { voice, named, quiet: quiet || !this.spoken, ...this.device && { device: this.device }, ...this.test && { test: "app", here: true } } })
+          body: JSON.stringify({ sdp: peer.localDescription.sdp, type: "offer", request_data: { voice, named, quiet: quiet || !this.spoken, ...this.device && { device: this.device }, ...this.locked && { locked: true }, ...this.test && { test: "app", here: true } } })
         });
         if (!answer2.ok) throw new Error(`ARCON answered ${answer2.status}`);
         await peer.setRemoteDescription(await answer2.json());
         await Promise.race([opened, new Promise((_, no) => setTimeout(() => no(new Error("No answer")), 15e3))]);
-        this.ping = window.setInterval(() => this.up && channel.send(`ping: ${Date.now()}`), 1e3);
+        let seconds = 0;
+        this.ping = window.setInterval(() => {
+          if (!this.up) return;
+          channel.send(`ping: ${Date.now()}`);
+          if (++seconds % 30 === 0) void this.quality();
+        }, 1e3);
         if (quiet && this.spoken) this.tell("quiet", false);
         return blocked ? "no mic" : "up";
       } catch (e) {
@@ -177,6 +262,19 @@
       this.mic?.getTracks().forEach((t) => t.stop());
       void this.audio?.close();
       this.mic = this.audio = this.hears = this.says = null;
+    }
+    /** How good the way home is, for ARCON's log: how much of the sound was lost, and how long it takes. */
+    async quality() {
+      if (!this.peer || !this.up) return;
+      let lost = 0, delay = 0, sent = 0;
+      (await this.peer.getStats()).forEach((s) => {
+        if (s.type === "remote-inbound-rtp" && s.kind === "audio") {
+          lost = s.packetsLost ?? 0;
+          delay = Math.round((s.roundTripTime ?? 0) * 1e3);
+        }
+        if (s.type === "outbound-rtp" && s.kind === "audio") sent = s.packetsSent ?? 0;
+      });
+      if (sent) this.tell("way", { lost, sent, delay, ...this.clear && { clear: this.clear() } });
     }
     drop() {
       this.close();
@@ -1582,11 +1680,19 @@ void main() {
       if (!line.spoken) cap.until = now() + 2500 + count(reply) * 300;
     }
   }
+  var voiced = new Spoken((text) => {
+    answer(text);
+    if (line.spoken && cap?.who === "arcon") {
+      cap.rate = 1e6;
+      if (cap.from > now()) cap.from = now();
+    }
+  }, () => line.spoken);
   function hear({ type, data }) {
     const at = now();
     switch (type) {
       case "user-started-speaking":
         talking = true;
+        if (!deaf()) voiced.drop();
         if (!deaf()) {
           if (phase !== "listening" || at > bigUntil) wakeAt = at;
           phase = "listening";
@@ -1605,9 +1711,10 @@ void main() {
         else if (!deaf()) caption("you", data.text.trim(), { until: now() + 6e3 });
         break;
       case "bot-llm-text":
-        answer(data.text ?? "");
+        voiced.write(data.text ?? "");
         break;
       case "bot-llm-stopped":
+        voiced.ended();
         if (!line.spoken) {
           doneAt = at;
           phase = "listening";
@@ -1618,6 +1725,7 @@ void main() {
         if (cap?.who === "arcon" && cap.from > at) cap.from = at;
         break;
       case "bot-stopped-speaking":
+        voiced.flush();
         if (fresh && at < thinkingUntil && cap?.who === "you") {
           phase = "thinking";
           break;
@@ -1642,8 +1750,14 @@ void main() {
   }
   function news(data) {
     const at = now();
+    if (data.captions) voiced.able = true;
+    if (data.words) {
+      voiced.words(data.words);
+      return;
+    }
     if (typeof data.meant === "boolean") {
       if (data.meant) {
+        voiced.begin();
         if (held) you(held, data.again);
       } else {
         if (cap?.who === "you") cap = null;

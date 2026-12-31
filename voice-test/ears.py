@@ -21,6 +21,7 @@ from pipecat.services.whisper.stt import WhisperSTTService
 from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import TurnAnalyzerUserTurnStopStrategy
 from pipecat.utils.time import time_now_iso8601
 
+import card
 from verdict import verdict
 from wake import BYE, STOP
 
@@ -103,8 +104,10 @@ NOTHING = re.compile(r"\W*(?:(?:thank you|thanks)(?: (?:so much |very much )?for
 # and is as sure as for the real thing. So for these words, and only these, a voice has to be in the sound: made equally loud, noises had
 # none of it, and real words 288 ms and more, also from across a room. Every other short word is believed: a real "No." came with -1.1 and "Stop." with -0.9,
 # and with one limit for all, 18 of 83 well understood answers were thrown away.
-FROM_NOISE = re.compile(r"\W*(?:(?:thank you(?: (?:very|so) much)?|thanks|bye|you|oh|hm+|um+|uh+|so|i|the|okay|ok|amen|hey arcon|okay arcon|arcon|are you there)\W*)+", re.I)
+FROM_NOISE = re.compile(r"\W*(?:(?:thank you(?: (?:very|so) much)?|thanks|bye|you|oh?|hm+|um+|uh+|so|i|the|okay|ok|amen|hey arcon|okay arcon|arcon|are you there)\W*)+", re.I)
 VOICE = 120  # thousandths of a second
+# Somebody humming has a voice too, but the voice model is never quite sure of it: at most 32 ms, against 128 and more in a real "thanks".
+CLEAR_VOICE = 64
 
 
 def made_up(part) -> bool:
@@ -120,10 +123,10 @@ def _voice_finder():
     return get_vad_model()
 
 
-def voice_in(sound: np.ndarray) -> int:
-    """For how many thousandths of a second somebody speaks in this sound."""
+def voice_in(sound: np.ndarray, sure: float = 0.5) -> int:
+    """For how many thousandths of a second somebody speaks in this sound. sure: how certain the voice model has to be."""
     sound = np.pad(sound.astype(np.float32), (0, -len(sound) % 512)) * 0.3 / max(float(np.abs(sound).max(initial=0)), 1e-4)
-    return int((np.asarray(_voice_finder()(sound)).ravel() > 0.5).sum()) * 32
+    return int((np.asarray(_voice_finder()(sound)).ravel() > sure).sum()) * 32
 
 
 def corrected(text: str) -> str:
@@ -208,7 +211,7 @@ class WholeSentences(WhisperSTTService):
         words = ", ".join(dict.fromkeys([*WORDS, *self.my_words()]))
         parts, _ = self._model.transcribe(sound, language="en", initial_prompt=CALLS, hotwords=words, condition_on_previous_text=False)
         text = corrected(" ".join(part.text.strip() for part in parts if not made_up(part)).strip())
-        if NOTHING.fullmatch(text) or FROM_NOISE.fullmatch(text) and voice_in(sound) < VOICE:
+        if NOTHING.fullmatch(text) or FROM_NOISE.fullmatch(text) and (voice_in(sound) < VOICE or voice_in(sound, 0.85) < CLEAR_VOICE):
             return ""
         return self.taught(text)
 
@@ -219,11 +222,11 @@ class WholeSentences(WhisperSTTService):
         text = ""
         if self._how.get(number) == "again" and self._seconds.get(number, 9) < 1.4:
             # "Stop", "yes" and "thanks" are not the end of the sentence before.
-            alone = await asyncio.to_thread(self.understand, audio[-int((self._seconds[number] + 0.8) * RATE) * 2 :])
+            alone = await asyncio.to_thread(card.first, self.understand, audio[-int((self._seconds[number] + 0.8) * RATE) * 2 :])
             if STOP.fullmatch(alone) or BYE.fullmatch(alone.strip(" .!")) or verdict(alone)[0]:
                 text, self._how[number] = alone, "new"
                 self._earlier = b""
-        text = text or await asyncio.to_thread(self.understand, audio)
+        text = text or await asyncio.to_thread(card.first, self.understand, audio)
         if not text:
             yield TranscriptionFinalizedFrame()
             return

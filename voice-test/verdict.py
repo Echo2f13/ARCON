@@ -37,6 +37,9 @@ def like(word: str, others: set[str]) -> bool:
     return word in others or len(word) > 2 and any(len(o) > 2 and (o.startswith(word) or word.startswith(o)) for o in others)
 
 
+ONLY_THANKS = re.compile(r"\W*(?:(?:thanks|thank you|thank you (?:so|very) much|thanks a lot|arcon|sir)\W*)+", re.I)
+
+
 def verdict(text: str, question: str = "", request: str = "") -> tuple[str, str]:
     """("yes" | "no" | "again" | "", what else they asked for). "" is neither: they talk about something else.
 
@@ -45,6 +48,8 @@ def verdict(text: str, question: str = "", request: str = "") -> tuple[str, str]
     text = text.replace("\u2019", "'").strip()
     if AGAIN.fullmatch(text):
         return "again", ""
+    if ONLY_THANKS.fullmatch(text):
+        return "", ""  # Whisper writes "Thank you." for a hum or a sigh, and that must never delete anything
     asked, left, kind, sure = set(tokens(question)), text, "", False
     while left:
         left = left[m.end() :] if (m := FILL.match(left)) else left

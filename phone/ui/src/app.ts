@@ -5,6 +5,7 @@
  * scene() decides what is shown, gather.ts draws it, and native.ts asks the phone for the rest.
  */
 import { resolveOrbState, type HudPhase, type OrbState } from '../../../voice-test/web/src/orbStates';
+import { Spoken } from '../../../voice-test/web/src/spoken';
 import { Line, type Message } from '../../../app/ui/src/line';
 import { Ears } from './ears';
 import { Gather, clamp, type Arc, type Scene } from './gather';
@@ -215,11 +216,18 @@ function answer(text: string) {
   }
 }
 
+/** The words as they are heard. The caption then needs no guess of its own. */
+const voiced = new Spoken((text) => {
+  answer(text);
+  if (aloud() && cap?.who === 'arcon') { cap.rate = 1e6; if (cap.from > now()) cap.from = now(); }
+}, () => aloud());
+
 function hear({ type, data }: Message) {
   const at = now();
   switch (type) {
     case 'user-started-speaking':
       talking = true;
+      voiced.drop();
       if (phase !== 'listening') wakeAt = at;
       phase = 'listening';
       if (cap?.who === 'arcon' && !cap.buttons.length) cap = null;
@@ -229,8 +237,9 @@ function hear({ type, data }: Message) {
       if (data.final) held = `${held} ${data.text.trim()}`.trim();
       else caption('you', data.text.trim(), { until: now() + 6000 }); // the words as they are being heard
       break;
-    case 'bot-llm-text': answer(data.text ?? ''); break;
+    case 'bot-llm-text': voiced.write(data.text ?? ''); break;
     case 'bot-llm-stopped':
+      voiced.ended();
       if (!aloud()) { doneAt = at; phase = 'listening'; }
       if (!fresh && !opened && (phone.silent || !phone.over)) native.notify(reply);
       break;
@@ -240,6 +249,7 @@ function hear({ type, data }: Message) {
       if (cap?.who === 'arcon' && cap.from > at) cap.from = at;
       break;
     case 'bot-stopped-speaking':
+      voiced.flush();
       if (fresh && at < thinkingUntil && cap?.who === 'you') { phase = 'thinking'; break; } // that was only "One moment"
       if (phase === 'speaking') doneAt = at;
       phase = 'listening';
@@ -254,8 +264,10 @@ function hear({ type, data }: Message) {
 
 function news(data: any) {
   const at = now();
+  if (data.captions) voiced.able = true;
+  if (data.words) { voiced.words(data.words); return; }
   if (typeof data.meant === 'boolean') {
-    if (data.meant) { if (held) you(held, data.again); } else { if (cap?.who === 'you') cap = null; phase = 'listening'; }
+    if (data.meant) { voiced.begin(); if (held) you(held, data.again); } else { if (cap?.who === 'you') cap = null; phase = 'listening'; }
     if (data.stranger) caption('note', "I heard a voice I don't know.");
     held = '';
   }

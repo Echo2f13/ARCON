@@ -22,18 +22,24 @@ from datetime import date, datetime, timedelta
 import httpx
 from loguru import logger
 
+import announce
 import calc
 import hearing
+import fixed
 import interpret
 import lookup
 import trial
+import outside
 import phone
 import reminder_words
+import runner
 from lookup import CLOUD, web
 from sounds import closest
 
-PATIENCE = 9.0  # seconds until the old way of reading is used
+PATIENCE = 5.5  # seconds until the old way of reading is used; nobody waits longer than 6 for a decision
 HERE_AFTER, CLOUD_UNTIL = 2.5, 4.5  # seconds after which the PC's small model is asked too, and until when the cloud's answer is better
+HERE_SOON, CLOUD_SOON = 0.8, 3.0  # the same while the cloud is known to be slow
+SLOW_FOR = 180  # seconds for which that is remembered
 AGAIN = 1.5  # the free service sometimes stalls: after this the question is sent a second time
 
 
@@ -295,7 +301,7 @@ TOOLS = [
     ),
     tool(
         "lists",
-        "The user's lists: shopping, to-do, or any name. add makes the list if it is new. done: they bought or did it. clear: empty the whole list. "
+        "The user's lists: shopping, to-do, or any name. add makes the list if it is new. done: they bought or did it. clear: empty or delete the whole list. "
         "undo: take the last change to lists or notes back. For several lists, one call each.",
         do=one_of("add", "done", "remove", "read", "clear", "has", "lists", "open", "undo"),
         list=about(TEXT, "its name, like shopping, to-do or Goa trip"),
@@ -346,6 +352,7 @@ TOOLS = [
         ),
         app=about(TEXT, "the program whose window is meant, if they name one; empty for the one in front"),
         text=about(TEXT, "for type: the words; for compose and rewrite: what to write or change, with all they said about it"),
+        instead=about(YES, "for type: it replaces all the text that is in the window now, \"remove what is there and type ...\""),
         button=about(TEXT, "for click: what to click, with all they said about it: \"Continue\", \"the blue button at the bottom\", \"third link\", \"search box\". For type: the box to type into, if they name one"),
         how=about(one_of("double", "right"), "for click, only if they say double-click or right-click"),
         keys=about(TEXT, "for keys: like ctrl+shift+n"),
@@ -392,8 +399,8 @@ TOOLS = [
     tool("week", "How the user's last seven days were: applications, answers, practice, website visits, finished tasks. \"How was my week\", \"weekly summary\".", do=one_of("review")),
     tool(
         "home_server",
-        "Their home server (Proxmox, at home) and their own website, their portfolio. status: how the server is. site: whether the website is up. visits: who and how many visited the website. mine: the last visitor was the user themself, so don't count that device. A git project named server is repos.",
-        do=one_of("status", "site", "visits", "mine", "not_mine"),
+        "Their home server (Proxmox, at home) and their own website, their portfolio. status: how the server is. backups: the last good backup and whether one is due. site: whether the website is up. visits: who and how many visited the website. mine: the last visitor was the user themself, so don't count that device. A git project named server is repos.",
+        do=one_of("status", "backups", "site", "visits", "mine", "not_mine"),
         days=about({"type": "integer"}, "for visits: 0 today, 1 yesterday, 7 this week, 30 this month"),
         date=about(TEXT, "for visits on one other day: YYYY-MM-DD"),
         detail=about(TEXT, "for visits: \"yes\" if they want to know more, like which pages or where from"),
@@ -426,7 +433,7 @@ TOOLS = [
     tool(
         "repos",
         "Look at the user's git projects and GitHub. changes: what is not committed or pushed anywhere. log: what they did. build: how the last one on GitHub went; watch: say when it is done.",
-        do=one_of("changes", "status", "log", "build", "watch", "prs", "reviews", "issues", "notifications", "web"),
+        do=one_of("changes", "updates", "status", "log", "build", "watch", "prs", "reviews", "issues", "notifications", "web"),
         project=TEXT,
         when=one_of("", "today", "yesterday", "week", "last week", "month", "last month"),
     ),
@@ -570,8 +577,8 @@ TOOLS = [
     ),
     tool(
         "notifications",
-        "The notifications on the PC or the phone: messages people sent (WhatsApp, Slack, mail and so on) and what programs reported. read: what is in them, \"do I have any messages\", \"what did Priya write\". who: only if they ask how many there are. clear: remove them. \"Tell me when Priya writes\" is later. GitHub's are in repos.",
-        do=one_of("read", "who", "clear"),
+        "The notifications on the PC or the phone: messages people sent (WhatsApp, Slack, mail and so on) and what programs reported. read: what is in them, \"do I have any messages\", \"what did Priya write\". who: only if they ask how many there are. clear: remove them. \"Tell me when Priya writes\" is later. announce: from now on say who writes in this app, during a talk or with earphones; silence: no longer; announced: which apps. GitHub's are in repos.",
+        do=one_of("read", "who", "clear", "announce", "silence", "announced"),
         name=about(TEXT, "only from this person or program"),
         minutes=about(NUMBER, "only from the last minutes"),
     ),
@@ -668,7 +675,7 @@ You are the part of ARCON, a voice assistant, that decides what to do with the u
 
 
 def tools(also: list[dict] = (), without: set[str] = frozenset()) -> list[dict]:
-    return [t for t in [*TOOLS, *also] if t["function"]["name"] not in without]
+    return [t for t in [*TOOLS, *outside.for_planner(), *also] if t["function"]["name"] not in without]
 
 
 def calendar(now: datetime) -> str:
@@ -821,10 +828,10 @@ async def _ask(body: dict) -> dict:
     return reply.json()["choices"][0]["message"]
 
 
-async def ask(messages: list[dict], those: list[dict], patience: float, tokens: int = 700, must: bool = True) -> dict:
+async def ask(messages: list[dict], those: list[dict], patience: float, tokens: int = 700, must: bool = True, model: str = "") -> dict:
     """The model's answer with tool calls. After a silence it is asked a second time, and the first answer counts."""
     body = {
-        "model": lookup.CLOUD_MODEL,
+        "model": model or lookup.CLOUD_MODEL,
         "messages": messages,
         "tools": those,
         "tool_choice": "required" if must else "auto",
@@ -842,6 +849,8 @@ async def ask(messages: list[dict], those: list[dict], patience: float, tokens: 
                 if not one.exception():
                     return one.result()
                 trouble = one.exception()
+                if isinstance(trouble, httpx.HTTPStatusError) and trouble.response.status_code in (400, 401, 403, 404, 410):
+                    raise trouble  # it would be the same again, a hundred times
                 if isinstance(trouble, httpx.HTTPStatusError) and trouble.response.status_code == 429:
                     refused += 1
                     if refused > 1:  # too many requests in a minute, and more of them only make that longer
@@ -972,6 +981,7 @@ OPEN_IT = re.compile(r"\W*(?:(?:ok|okay|and|now|so|yes|then|please|can you|could
 MADE = {"record stop": ("record", "last"), "draw draw": ("draw", "open"), "write new": ("write", "open"), "write change": ("write", "open"), "write save": ("write", "open"), "write explain": ("write", "open"), "write continue": ("write", "open"), "write earlier": ("write", "open"), "write read": ("write", "open")}
 BACK = re.compile(r"\b(back to (?:normal|what it was|how it was|before|the way it was|where it was)|(?:as|like|how) it was(?: before)?|normal again)\b", re.I)
 CALLED_OFF = re.compile(r"\W*(?:(?:no|oh|okay|ok|actually|wait|please)\W+)*(?:cancel|forget|stop|drop|scrap) (?:it|that|this|that one)(?: please| again)?\W*", re.I)
+THIS_FILE = re.compile(r"\b(?:this|the open) (?:whole |entire )?(?:pdf|word file|document|paper|contract|agreement|letter|invoice|report|spreadsheet|presentation|slides?|file)\b", re.I)
 USUAL = {"later": "plan", "remind": "add", "calendar": "add", "notes": "write", "lists": "add", "routines": "make", "document": "ask", "video": "summary", "write": "new", "draw": "draw"}
 ALIKE = (  # the models sometimes take the word another tool uses
     ("stop", "cancel", "end", "abort", "quit"), ("remove", "delete", "drop", "cancel", "clear"), ("list", "show", "read", "tell"), ("add", "make", "new", "create", "write", "save", "draft"),
@@ -1035,6 +1045,7 @@ TALK_LESS = re.compile(
     r"(?:give (?:me )?)?shorter answers|(?:give|keep) (?:me |your )?(?:answers )?(?:short|shorter)(?: answers)?)(?: please| from now on| okay| next time)*\W*", re.I)
 SAY_NOTHING = re.compile(r"\W*(?:(?:okay|ok|now|please|just|arcon)\W+)*(?:say nothing|(?:don't|do not|no need to) (?:say (?:anything|a word)|answer|reply|respond)(?: to (?:that|this|me))?|(?:be|stay|keep) (?:quiet|silent)|not a word)(?: please| now| for now)*\W*", re.I)
 TO_DO_THEN = re.compile(r"(?:play|pause|stop|turn|lock|open|close|start|mute|unmute|set|show|read|tell me|send|save|record|skip|dim|switch|put|shut|resume|give me|check|look|search|write|add)\b", re.I)
+COMPARE_TYPED = re.compile(r"\b(?:compare|check|does|is)\b.{0,30}\b(?:you(?:'ve| have)?|there) (?:just )?(?:written|wrote|typed)\b.{0,60}\bwhat i (?:just )?(?:told|said|dictated)\b", re.I)
 WHAT_WROTE = re.compile(r"\W*(?:(?:okay|ok|so|and|wait)\W+)*(?:what (?:did|have) you (?:write|written|wrote)|read (?:me )?(?:what you wrote|the (?:letter|text|poem|story|speech|essay)))(?: there| exactly| again| please| to me| so far)*\W*", re.I)
 IN_THAT = re.compile(r"\W*(?:(?:okay|ok|no|and|now|actually|please|can you|make it|do it|write it|say it|put it|but)\W+)*(?:in|into) (\w+)(?: please| instead| then)*\W*", re.I)
 AND_KEEP = re.compile(r"\b(?:and|then)\b[^.?!]{0,30}?\b(?:put|save|write|add|note|keep)\b[^.?!]{0,70}?\b(?:my notes?|notes|list|calendar)\b|\band (?:then )?remind me\b", re.I)
@@ -1328,6 +1339,8 @@ def mended(steps: list[Step], heard: str) -> list[Step]:
             step.tool, step.want = "write", {"do": "change", "what": heard}  # it belongs in the text written before, also after another question
         if len(steps) == 1 and step.tool in ("notes", "lists") and step.want.get("do") == "undo" and journal.kept_last() == "write" and not re.search(r"\b(?:notes?|list)\b", heard, re.I):
             step.tool, step.want = "write", {"do": "earlier"}  # the text was the last thing that was changed
+        if step.tool == "screen" and step.want.get("do") == "screen" and THIS_FILE.search(heard):  # all of it, not only what is in view
+            step.tool, step.want = "document", {"do": "ask", "question": heard, "this": True}
         if step.tool == "notes" and step.want.get("do") in ("change", "add", "edit", "update"):  # there is no such thing for a note
             if journal.lately("write"):
                 step.tool, step.want = "write", {"do": "change", "what": said}
@@ -1421,6 +1434,12 @@ def mended(steps: list[Step], heard: str) -> list[Step]:
             step.tool, step.want = "music", {"do": "volume", "level": min(int(level[1]), 100)}
         if step.tool == "window" and step.want.get("do") == "type" and re.search(r"\bcopy\b", said, re.I) and not re.search(r"\b(type|write|paste|put|enter|insert)\b", said, re.I):
             step.tool, step.want = "screen", {"do": "copy"}  # into the clipboard, not into their window
+        if step.tool == "window" and step.want.get("do") == "type" and WHAT_I_SAID.search(heard):
+            step.want |= {"text": "what I said before", "instead": bool(re.search(r"\b(?:remove|replace|delete|clear|erase|instead|wipe)\b", heard, re.I))}
+        if step.tool == "screen" and COMPARE_TYPED.search(heard):
+            step.tool, step.want = "window", {"do": "read_back", "app": "Notepad" if re.search(r"\bnote ?pad\b", heard, re.I) else ""}
+        if step.tool == "notes" and step.want.get("do") == "last" and re.search(r"\bnote ?pad\b", heard, re.I):
+            step.tool, step.want = "window", {"do": "read_back", "app": "Notepad"}
         if step.tool == "window" and step.want.get("do") == "read_back" and not re.search(r"\b(wr[io]te|written|typed?|dictated?|read|say|says|said|there|text)\b", said, re.I) or step.tool in ("talk", "ask", "search") and ON_SCREEN.search(said):
             step.tool, step.want = "screen", {"do": "screen", "question": heard}
         if step.tool == "apps" and step.want.get("do") == "end" and not re.search(r"\b(?:end|kill|quit|exit|force|complete\w*|full\w*|really|background|processe?s?|task manager)\b", heard, re.I):
@@ -1446,6 +1465,10 @@ def mended(steps: list[Step], heard: str) -> list[Step]:
                 step.want["do"] = "remove"
     if len(steps) > 1 and len(heard.split()) < 4 and re.match(r"\W*(?:stop|pause)\b", heard, re.I) and any(s.tool != "music" for s in steps):  # "stop it" is one thing: the stopwatch they talk about, not the music as well
         steps = [s for s in steps if s.tool != "music"]
+    clears = [s for s in steps if s.tool == "lists" and s.want.get("do") == "clear" and not s.want.get("keep")]
+    if len(clears) > 1:  # "delete my movies and books lists" is one question, not two
+        clears[0].want["lists"] = [s.want.get("list", "to-do") for s in clears]
+        steps = [s for s in steps if s not in clears[1:]]
     if newest := next((s for s in steps if s.want.get("newest")), None):
         steps = [newest]  # one thing is undone, not a second one as well
     for step in steps:
@@ -1536,28 +1559,59 @@ def conversation(turns: list[tuple[str, str]], most: int = 12) -> str:
     return "\n".join(f"{'User' if role == 'user' else 'ARCON'}: {' '.join(text.split())[:500]}" for role, text in turns[-most:])
 
 
+class Slow:
+    """Which model was late a moment ago, so that nobody waits for it again right away."""
+
+    until = 0.0
+
+    def now(self) -> bool:
+        return time.monotonic() < self.until
+
+    def was(self, late: bool):
+        if late and not self.now():
+            logger.info("The cloud is slow, so the others are asked sooner for some minutes")
+        self.until = time.monotonic() + SLOW_FOR if late else 0.0
+
+
+slow = Slow()
+SECOND = os.environ.get("ARCON_CLOUD_SPARE", "nvidia/nemotron-3-ultra-550b-a55b")  # as good as the first at this, with an allowance of its own
+
+
 async def _either(messages: list[dict], those: list[dict], patience: float, until: float = 0) -> dict:
-    """The cloud's answer, or that of the PC's small model when the cloud is away or stalls."""
+    """The cloud's answer; when that is late or away, the second model's there; and only then the small one's on the PC, which is wrong
+    more often. Never later than patience, and only one answer counts."""
     began = time.monotonic()
-    cloud = asyncio.ensure_future(ask(messages, those, patience))
-    here: asyncio.Future | None = None
+    end = began + patience
+    first = asyncio.ensure_future(ask(messages, those, patience))
+    clouds, here = [first], None
+    after, best = (HERE_SOON, CLOUD_SOON) if slow.now() else (HERE_AFTER, CLOUD_UNTIL)
+    best = began + min(until or best, patience)
     try:
-        await asyncio.wait([cloud], timeout=HERE_AFTER)
-        if cloud.done() and not cloud.exception():
-            return cloud.result()
-        here = asyncio.ensure_future(ask_here(messages, those))
-        await asyncio.wait([cloud], timeout=max(began + (until or CLOUD_UNTIL) - time.monotonic(), 0))
-        waiting = {cloud, here}
-        while waiting:
-            done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
-            for one in sorted(done, key=lambda f: f is here):  # the cloud's first
-                if not one.exception() and one.result().get("tool_calls"):
-                    logger.info(f"Read by {'the small model on the PC' if one is here else 'the cloud'}")
-                    return one.result()
-        raise cloud.exception() or ValueError("no steps")
+        await asyncio.wait([first], timeout=after)
+        if first.done() and not first.exception():
+            slow.was(False)
+            return first.result()
+        clouds.append(asyncio.ensure_future(ask(messages, those, max(end - time.monotonic(), 0.5), model=SECOND)))
+        if not lookup.busy():
+            here = asyncio.ensure_future(ask_here(messages, those))
+        right = lambda one: one.done() and not one.exception() and one.result().get("tool_calls")
+        while (now := time.monotonic()) < end:
+            chosen = next(filter(right, clouds), None)
+            if not chosen and here and right(here) and (now >= best or all(one.done() for one in clouds)):
+                chosen = here
+            if chosen:
+                slow.was(chosen is not first)
+                logger.info(f"Read by {'the small model on the PC' if chosen is here else 'the first model' if chosen is first else 'the second model'}")
+                return chosen.result()
+            if not (left := [one for one in (*clouds, here) if one and not one.done()]):
+                break
+            await asyncio.wait(left, timeout=(best if now < best else end) - now, return_when=asyncio.FIRST_COMPLETED)
+        slow.was(True)
+        raise first.exception() if first.done() and first.exception() else TimeoutError("no steps in time")
     finally:
-        for one in filter(None, (cloud, here)):
+        for one in filter(None, (*clouds, here)):
             one.cancel()
+            one.add_done_callback(lambda job: job.cancelled() or job.exception())
 
 
 POINTS_BACK = re.compile(r"\b(that|this|it|then|them|those|these|there|before|after|by then|same (?:day|time|place))\b", re.I)
@@ -1945,11 +1999,17 @@ def tasks_going() -> bool:
 TAKE_BACK = re.compile(r"\W*(?:(?:no|oh|okay|ok|actually|wait|please|sorry|hang on|hold on|hmm)\W+)*(?:(?:cancel|forget|drop|scrap|undo|scratch|delete|remove) (?:it|that|this|that one|that again)|take (?:it|that) back|never ?mind(?: that)?|(?:don't|do not) do (?:it|that))(?: please| again| now)*\W*", re.I)
 
 
+WHAT_I_SAID = re.compile(r"\b(?:type|write|put)\b[^.?!]{0,20}\bwhat (?:i|i've|i have|i had) (?:just )?(?:said|told|dictated)\b", re.I)
+UNDO_LAST = re.compile(r"\W*(?:(?:no|oh|okay|ok|actually|wait|please|sorry|arcon|can you|could you)\W+)*(?:undo (?:it|that|this|the last (?:thing|change)(?: you did| you made)?|what you (?:just |last )?did(?: last)?)|(?:put|set|change) (?:it|that) back(?: (?:to (?:what|how) it was|how it was|as it was))?)(?:\W+(?:please|arcon|sir|again))*\W*", re.I)
+
+
 def take_back(turns: list[tuple[str, str]]) -> list[Step]:
     """ "Added milk." - "No wait, cancel that": exactly what was done just now is undone, not the newest timer.
 
     If that request did two or three things, all of them are; the answer names each one."""
     heard = turns[-1][1]
+    if UNDO_LAST.fullmatch(heard) and not journal.last_line() and runner.newest("")[0]:
+        return [Step("undo", {"do": "last"}, heard)]  # from before a restart, or an earlier call
     if not TAKE_BACK.fullmatch(heard) or not journal.just_now() or playing():
         return []
     did = [*(what.partition(":")[0] for what in journal.together()[:-1]), journal.last()]
@@ -2051,6 +2111,13 @@ async def plan(turns: list[tuple[str, str]], now: str, also: list[dict] = (), wi
         return [last]
     if short := cut_short(turns):
         return [short]
+    if (reply := announce.answer(turns)) is not None:
+        return [Step("notifications", {"do": "read", "name": reply["read"], "minutes": 15}, turns[-1][1]) if reply["read"] else Step("tell", {"text": "Very well."}, turns[-1][1])]
+    if not playing() and not (journal.just_now() and TAKE_BACK.fullmatch(turns[-1][1])):
+        if plain := fixed.read(turns[-1][1], "phone" if "speaking to you on their phone" in now else "pc"):
+            if plain[0] not in without and plain[1].get("do") not in without:
+                logger.info(f"A plain command, read here: {plain[0]}:{plain[1].get('do', '')}")
+                return [Step(plain[0], plain[1], turns[-1][1])]
     before = conversation(turns[:-1])
     asked = f"{now}\n\n" + (f"The conversation so far:\n{before}\n\n" if before else "") + f"The user's newest message:\n{turns[-1][1]}"
     if TAKE_BACK.fullmatch(turns[-1][1]) and journal.just_now():
@@ -2063,12 +2130,12 @@ async def plan(turns: list[tuple[str, str]], now: str, also: list[dict] = (), wi
         return steps
     messages = [{"role": "system", "content": RULES}, {"role": "user", "content": lookup.without_private(asked)}]
     several = len(turns[-1][1].split()) > 35  # five wishes in one breath: the small model forgets some of them
-    steps = mended(read(await _either(messages, tools(also, without), patience, 7.5 if several else 0)), turns[-1][1])
+    steps = mended(read(await _either(messages, tools(also, without), patience, 5.0 if several else 0)), turns[-1][1])
     if title := only_repeats(steps, turns[-1][1]):  # "and that other sad one by them, The Scientist" is not Fix You once more
         logger.info("That was done already, so the message is read again")
         messages[-1]["content"] += f"\n\n(\"{title}\" was done already, before this message. They mean ANOTHER one now: take its title from their newest message, and do the same with it as with the one before: queue it if that was queued.)"
         with suppress(Exception):
-            steps = mended(read(await _either(messages, tools(also, without), patience)), turns[-1][1])
+            steps = mended(read(await _either(messages, tools(also, without), max(patience - (time.monotonic() - began), 1.5))), turns[-1][1])
     steps = with_its_name(about_own(steps, turns), turns)
     steps = look_up_people(about_the_song(reckon_on(steps, turns), turns), turns, now)
     steps = only_that(steps, turns, now)
@@ -2083,7 +2150,7 @@ async def plan(turns: list[tuple[str, str]], now: str, also: list[dict] = (), wi
 
 ABILITY = {
     "job_applications": "Applications", "think": "Council", "interview_practice": "Coach", "my_words": "Wordbook", "self_check": "SelfCheck", "week": "Week", "home_server": "HomeServer", "news_for_me": "Butler", "claude": "Claude", "music": "Music", "spotify": "Spotify", "jam": "Jam", "apps": "Apps", "browse": "Browse", "pc": "Computer", "record": "Recorder", "lists": "Notes", "notes": "Notes",
-    "earlier_talks": "Talks", "files": "Files", "jobs": "Jobs", "repos": "Repos", "research": "Research", "read_aloud": "Reader", "screen": "Screen", "day": "Day", "calculate": "Rough", "later": "Rough", "arcon": "Listening", "calendar": "Agenda", "routines": "Routines", "tidy_files": "Filing", "window": "Windowing", "settings": "Settings", "places": "Places", "money": "Money", "news": "News", "count": "Counts", "message": "Messages", "translate": "Tongues", "handy": "Handy", "write": "Writing", "notifications": "Alerts", "video": "Videos", "phone": "Phone", "document": "Documents", "draw": "Papers",
+    "earlier_talks": "Talks", "files": "Files", "jobs": "Jobs", "repos": "Repos", "research": "Research", "read_aloud": "Reader", "screen": "Screen", "day": "Day", "calculate": "Rough", "later": "Rough", "arcon": "Listening", "calendar": "Agenda", "routines": "Routines", "tidy_files": "Filing", "window": "Windowing", "settings": "Settings", "places": "Places", "money": "Money", "news": "News", "count": "Counts", "message": "Messages", "translate": "Tongues", "handy": "Handy", "write": "Writing", "notifications": "Alerts", "video": "Videos", "phone": "Phone", "document": "Documents", "draw": "Papers", "outside": "Outside",
 }  # fmt: skip
 
 

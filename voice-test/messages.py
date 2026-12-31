@@ -11,6 +11,8 @@ from loguru import logger
 
 import apps
 import lookup
+import pagefile
+import runner
 import skills
 import tongues
 import vault
@@ -61,6 +63,10 @@ def open_chat(text: str, number: str = ""):
 CHANGE = "You change a message that the user is about to send to somebody. Make exactly the change they ask for and keep everything else as it is. Reply with the new message only: no quotes, no introduction."
 
 
+pagefile.card("Messages", ("save_number",), "keeps numbers on the page People")
+runner.UNSEEN["Messages draft"] = "WhatsApp does not tell what is in its text field; the user sees it and presses send"
+
+
 class Messages(Skill):
     SHAPE = shape(do=str, to=str, text=str, number=str, language=str, how=str)
     _drafted = 0.0
@@ -81,7 +87,7 @@ class Messages(Skill):
                 return "Tell me the name and the whole number, please.", ""
             text = vault.read(vault.page(PAGE)) or TITLE
             lines = [line for line in text.rstrip("\n").split("\n") if not ((m := LINE.match(line.strip())) and m["name"].strip().lower() == name.lower())]
-            vault.write(vault.page(PAGE), "\n".join([*lines, f"- {name}: +{digits(want['number'])}"]) + "\n")
+            pagefile.write(vault.page(PAGE), "\n".join([*lines, f"- {name}: +{digits(want['number'])}"]) + "\n")
             skills.before("a number was saved on the page People")
             self.hide = True
             return f"Saved. {name}'s number ends in {' '.join(only[-3:])}.", ""

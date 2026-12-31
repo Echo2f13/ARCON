@@ -25,15 +25,21 @@ import names
 import notes
 import repos
 import research
+import runner
 import skills
 import voiceprint
 import wake
 from elsewhere import NotHere
+from runner import How, Result
 from share import TOKEN, packed, unpacked
 
 ADDRESS = "http://127.0.0.1:17870/pc"  # the PC, at this end of the connection it opened
 AWAY = "Your PC isn't connected, so I can't do that right now."
 QUIET = {"lists": "", "players": [], "loud": False, "others": False, "gauges": {}, "recording": False, "download": False, "jobs": {}, "watches": {}, "moment": None}
+
+
+class Lost(NotHere):
+    """The connection broke after the PC had been asked, so it may have done it."""
 
 
 class PC:
@@ -127,7 +133,25 @@ class PC:
             return reply.raise_for_status().json()
         except httpx.TransportError as e:
             self.failed(e, what)
-            raise NotHere(what) from e
+            raise (NotHere if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)) else Lost)(what) from e
+
+    async def became(self, number: str, tries: int = 1) -> Result:
+        """What came of something the PC was asked for. It may be back in a few seconds."""
+        for n in range(tries):
+            if n:
+                await asyncio.sleep(1.5)
+            try:
+                reply = (await self.http.post("/job", json={"number": number}, timeout=httpx.Timeout(8, connect=1))).raise_for_status().json()
+                return Result(reply["say"], reply["note"], How(reply["how"]), reply["checked"])
+            except (httpx.HTTPError, ValueError, KeyError) as e:
+                logger.info(f"The PC did not say what became of it: {type(e).__name__}")
+        return Result("", how=How.CANNOT_TELL)
+
+    async def undo(self, number: str) -> bool | None:
+        try:
+            return await self.ask("undo", number=number)
+        except (NotHere, httpx.HTTPError):
+            return None
 
     def tell(self, what: str, **want):
         """The same, without waiting for it."""
@@ -143,6 +167,12 @@ class PC:
 
 
 pc = PC()
+LOST = {
+    How.DONE: "Done. I lost the connection to your PC for a moment, but it worked.",
+    How.NOT_DONE: "I lost the connection to your PC, and it did not get to that. Please ask me again.",
+    How.CANNOT_TELL: "I lost the connection to your PC in the middle of that, so I can't tell whether it worked.",
+    How.WAITING: "I lost the connection to your PC. Please ask me again.",
+}
 
 # -- what the PC can do ----------------------------------------------------------------------------
 
@@ -185,6 +215,15 @@ def on_pc(kind: type) -> type:
             if not self._mine(turns, sure):
                 return "", heard, ""
             try:
+                if self.knows(heard):  # it will do something, so it goes into the book before it does
+                    whole = {}
+
+                    async def there() -> Result:
+                        whole.update(await self._there(turns, sure=sure))
+                        return self._came(whole)
+
+                    came = await runner.run(kind.__name__, "by heart", there, lambda: self._asks, there=True)
+                    return came.say, whole.get("rest", ""), came[1]
                 done = await self._there(turns, sure=sure)
             except NotHere:
                 if self.knows(heard):
@@ -194,16 +233,29 @@ def on_pc(kind: type) -> type:
             return done["say"], done["rest"], done["note"]
 
         async def act(self, want: dict, turns) -> tuple[str, str]:
-            done = await self._there(turns, act=want)
-            return done["say"], done["note"]
+            async def there() -> Result:
+                return self._came(await self._there(turns, act=want))
+
+            return await runner.run(kind.__name__, str(want.get("do", "")), there, lambda: self._asks, there=True)
+
+        @staticmethod
+        def _came(done: dict) -> Result:
+            if "how" not in done:
+                return runner.adapted((done["say"], done["note"]), False)
+            return Result(done["say"], done["note"], How(done["how"]), done["checked"])
 
         async def _there(self, turns, **how) -> dict:
             """Let the PC's own ability look at it."""
-            want = {"call": self._call, "skill": kind.__name__, "turns": turns, "sure": False} | how
+            number = runner.next_number()
+            want = {"call": self._call, "skill": kind.__name__, "turns": turns, "sure": False, "number": number} | how
             if kind.__name__ == "Reader":
                 want["reader"] = {"at": self.at, "mute": self.mute, "stopped": min(time.monotonic() - self._stopped_at, 1e6)}
             try:
                 done = await pc.ask("skill", timeout=150, **want)
+            except Lost:
+                self._asks, self.choices = False, []
+                came = await pc.became(number, 3)
+                return {"say": came.say or LOST[came.how], "note": came[1], "rest": "", "how": came.how, "checked": came.checked}
             except NotHere:
                 self._asks, self.choices = False, []
                 raise
@@ -213,6 +265,8 @@ def on_pc(kind: type) -> type:
                 setattr(self, name, value)
             for was in done.get("before", []):
                 skills.before(was)
+            if done.get("undo"):
+                runner.can_undo()
             return done
 
     Far.__name__ = Far.__qualname__ = kind.__name__
@@ -397,6 +451,7 @@ def take_over():
     files.projects, files.show = _projects, _show
     repos.repos = _projects  # only to know their names; the PC looks which ones have git
     notes.Notes._show, research.open_report = _show_note, _open_report
+    runner.ask_there, runner.undo_there = pc.became, pc.undo
     day.the_code, day.country = _code, lambda: pc.names["country"]
     voiceprint.other_copy = ("your PC", _forget_voice)
     slow = lookup.busy

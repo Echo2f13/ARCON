@@ -436,7 +436,7 @@ Examples:
         do = want["do"]
         logger.info(f"Jobs: {do} {want.get('project', '')}")
         if do in ("test", "lint", "build", "dev"):
-            return await self._run(do, want.get("project", ""), want.get("show", False)), ""
+            return await self._begin(do, want.get("project", ""), want.get("show", False)), ""
         if do == "stop":
             return await self._stop(want.get("what", ""), want.get("project", "")), ""
         if do == "why" and not desk.last:
@@ -458,7 +458,7 @@ Examples:
         desk.later(watch_download())
         return "I'll tell you when it's done.", ""
 
-    async def _run(self, do: str, name: str, show: bool) -> str:
+    async def _begin(self, do: str, name: str, show: bool) -> str:
         what = {"test": "tests", "lint": "lint check", "build": "build", "dev": "development server"}[do]
         folder = next(iter(files.find_folder(name, True, files.projects())), None) if name else self._current(do)
         if not folder:
@@ -496,6 +496,8 @@ Examples:
             return "I'm not running that." if name or not desk.find() else "I'm not running that one."
         for job in jobs:
             await desk.stop(job)
+        if alive := [j for j in jobs if await asyncio.to_thread(psutil.pid_exists, j.process.pid)]:
+            return f"I couldn't stop {joined([said(j.name) for j in alive])}. It is still running."
         words = [("the tests of " if j.do == "test" else "the build of " if j.do == "build" else "") + said(j.name) for j in jobs]
         return f"Stopped {joined(words)}."
 
@@ -533,4 +535,6 @@ Examples:
         for job in desk.find("dev"):
             job.stopped = job.stopped or job.port == port  # so it is not reported as a surprise
         await asyncio.to_thread(end_tree, process.pid)
+        if (await asyncio.to_thread(on_ports)).get(port):
+            return f"I couldn't free port {port}. Something is using it again."
         return f"Done. Port {port} is free."

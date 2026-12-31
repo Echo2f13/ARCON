@@ -1,5 +1,6 @@
 import { NeuralOrb } from './neuralOrb';
 import { asApp } from './notify';
+import { Spoken } from './spoken';
 import { OrbParams, resolveOrbState, type HudPhase, type OrbState } from './orbStates';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -111,27 +112,33 @@ function fail(message: string) {
   status.textContent = message;
 }
 
+const voiced = new Spoken(answer, () => spoken && !!mic);
+
 function onMessage(raw: string) {
   let m: { label?: string; type?: string; data?: any };
   try { m = JSON.parse(raw); } catch { return; }
   if (m.label !== 'rtvi-ai') return;
   switch (m.type) {
     case 'user-started-speaking':
+      voiced.drop();
       if (attention === 'open') wakeAt = performance.now();
       setPhase('listening');
       break;
     case 'user-stopped-speaking': if (attention === 'open') setPhase('thinking'); break;
     case 'user-transcription': if (m.data?.final) held = `${held} ${m.data.text.trim()}`.trim(); break;
     case 'bot-llm-text':
-      answer(m.data?.text ?? '');
+      voiced.write(m.data?.text ?? '');
       break;
-    case 'bot-llm-stopped': if (!spoken) { doneAt = performance.now(); setPhase('listening'); } break;
+    case 'bot-llm-stopped': voiced.ended(); if (!spoken) { doneAt = performance.now(); setPhase('listening'); } break;
     case 'bot-started-speaking': setPhase('speaking'); break;
-    case 'bot-stopped-speaking': doneAt = performance.now(); setPhase('listening'); break;
+    case 'bot-stopped-speaking': voiced.flush(); doneAt = performance.now(); setPhase('listening'); break;
     case 'error': errorAt = performance.now(); line('ARCON', m.data?.error ?? 'Something went wrong.'); break;
     case 'server-message':
+      if (m.data?.captions) voiced.able = true;
+      if (m.data?.words) { voiced.words(m.data.words); break; }
       if (typeof m.data?.meant === 'boolean') {
         // Shown only once it is clear that it was said to ARCON.
+        if (m.data.meant) voiced.begin();
         if (m.data.meant && held) { reply = null; line('You', held); setPhase('thinking'); }
         else setPhase('listening');
         if (m.data.stranger) status.textContent = 'Heard a voice I don\'t know';

@@ -14,6 +14,7 @@ import json
 import os
 import re
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -23,10 +24,12 @@ from loguru import logger
 import elsewhere
 import hands
 import hearing
+import humour
 import lookup
 import manner
 import rough
 import routines
+import runner
 import skills
 import vault
 from hands import TEXT, Step, about, journal, one_of, tool
@@ -118,6 +121,8 @@ class Done:
     note: str = ""  # facts for the brain, which answers in its own words
     private: bool = False
     asks: bool = False  # it needs an answer from the user
+    how: runner.How = runner.How.DONE  # done, not done, cannot tell or waiting: see runner.py
+    checked: bool = False  # somebody looked whether that is true
 
 
 IDLE = re.compile(r"Nothing is going on|not working on anything|no result to tell|^That one is (?:finished|done)", re.I)
@@ -163,9 +168,10 @@ class Crew:
                     logger.info(f"{name} has nothing to tell: {type(e).__name__}")
         return " ".join(said)
 
-    async def use(self, step: Step, turns: list[tuple[str, str]], jobs: list[dict]) -> Done:
-        """Carry out one step. What was before goes into the journal, so it can be put back."""
-        self.doing = asyncio.ensure_future(self._use(step, turns, jobs))
+    async def use(self, step: Step, turns: list[tuple[str, str]], jobs: list[dict], number: str = "", heard: float = 0.0) -> Done:
+        """Carry out one step. What was before goes into the journal, so it can be put back. number: see runner.py."""
+        with runner.request(number, step.wish or step.tool, heard):
+            self.doing = asyncio.ensure_future(self._use(step, turns, jobs))
         return await asyncio.shield(self.doing)  # what has begun is finished and written down, even if they talk on
 
     async def _use(self, step: Step, turns: list[tuple[str, str]], jobs: list[dict]) -> Done:
@@ -173,7 +179,11 @@ class Crew:
         with skills.seeing_before() as was:
             try:
                 if step.tool == "remind":
-                    done.say = await self.reminders.act(step.want | {"heard": turns[-1][1]}, jobs)
+                    came = await runner.run("Reminders", step.want.get("do", ""), lambda: self.reminders.act(step.want | {"heard": turns[-1][1]}, jobs))
+                    done.say, done.how, done.checked = came.say, came.how, came.checked
+                elif step.tool == "undo":
+                    came = await runner.undo_last(within=12 * 3600)
+                    done.say, done.how, done.checked = came.say, came.how, came.checked
                 else:
                     name, want = hands.form(step)
                     if step.tool == "notes" and (want.pop("answer", False) or "(the user's own text)" in want.get("text", "")):
@@ -187,7 +197,8 @@ class Crew:
                     if phone and phone.here and not on_phone:
                         want["far"] = True  # they may not be near the PC
                     try:
-                        done.say, done.note = await skill.act(want, turns)
+                        came = runner.adapted(await skill.act(want, turns), False)
+                        (done.say, done.note), done.how, done.checked = came, came.how, came.checked
                     except elsewhere.NotHere:
                         if step.tool != "music" or step.want.get("do") != "what":
                             raise
@@ -202,22 +213,24 @@ class Crew:
                     if name == "Screen" and phone and phone.here and not on_phone and done.say and not re.search(r"\b(?:pc|computer|laptop)\b", f"{turns[-1][1]} {done.say}", re.I):
                         done.say = f"On your PC{', ' + manner.title() if manner.title() else ''}: {done.say}"  # they may have meant the one in their hand
                     if not done.say and not done.note and step.tool in CHANGES:
+                        done.how, done.checked = runner.How.CANNOT_TELL, False
                         done.say = f"I'm not sure that worked: {step.wish or step.tool}."
                     done.asks = bool(skill.asked)
+                    done.how = runner.How.WAITING if done.asks else done.how
                     if step.tool == "document" and getattr(skill, "hide", False):
                         hands.file_talk = {"name": step.want.get("name") or hands.file_talk.get("name", "the one in front of them"), "at": time.time()}
                     if getattr(skill, "hide", False):
                         keep_private(done.say)
                         skill.hide, done.private = False, True
             except ValueError as e:  # the step leaves something open, and this asks for it
-                done.say, done.asks = str(e), True
+                done.say, done.asks, done.how = str(e), True, runner.How.WAITING
             except elsewhere.NotHere:
-                done.say = AWAY
+                done.say, done.how = AWAY, runner.How.NOT_DONE
             except StopIteration:
-                done.say = "I can't do that here."
+                done.say, done.how = "I can't do that here.", runner.How.NOT_DONE
             except Exception as e:
                 logger.warning(f"The step {step.tool} went wrong: {e!r}")
-                done.say = f"Sorry, that didn't work: {step.wish or step.tool}."
+                done.say, done.how = f"Sorry, that didn't work: {step.wish or step.tool}.", runner.How.CANNOT_TELL
         shown = "(private)" if done.private else done.say or "looked at it"
         journal.add(f"{step.tool} {step.want.get('do', '')}: {shown}{' (on the phone)' if on_phone else ''}" + (f" [before: {'; '.join(was)}]" if was else ""), step.wish or turns[-1][1], behind=self.behind)
         return done
@@ -286,6 +299,10 @@ class Work:
 
     def __init__(self, crew: Crew, words: str, turns: list[tuple[str, str]], steps: list[Step], jobs: list[dict], now: str, home: str = "", goal: str = "", aside: bool = False, news: list[str] | None = None, name: str = ""):
         self.id = next(self.numbers)
+        self.uid = uuid.uuid4().hex[:16]  # its steps are uid-1, uid-2, ..., also after a restart
+        self._numbered: dict[int, tuple[int, Step]] = {}
+        self._over: set[int] = set()  # the numbers of the steps that are over
+        self._known = 0  # how many of self.did the model has been told
         self.crew, self.words, self.turns, self.steps, self.jobs, self.now = crew, words, turns, steps, jobs, now
         self.home, self.goal = home, goal
         if goal and crew:
@@ -312,6 +329,9 @@ class Work:
         self.result, self.status = "", "running"
         self.told = False
         self.task: asyncio.Task | None = None
+
+    def number(self, step: Step) -> int:
+        return self._numbered.setdefault(id(step), (len(self._numbered) + 1, step))[0]
 
     # -- saying things ------------------------------------------------------------------------------
 
@@ -503,15 +523,22 @@ class Work:
                     results += await self._routine(step)
                     continue
                 else:
-                    done = await self.crew.use(step, self.turns, self.jobs)
+                    desk.save()  # so that a restart knows what was going on
+                    done = await self.crew.use(step, self.turns, self.jobs, f"{self.uid}-{self.number(step)}", self.began)
                     if self.goal and done.asks:  # nobody hears the question
                         self.crew.dropped()
                         done.say += " (This needs the user's answer, so it was not done. Say so in the report.)"
                 say = done.say
                 if step.tool == "remind" and step.want.get("do") == "add":
                     say, reminded = re.sub(r"^Okay\. I'll remind you ", "And I'll remind you ", say) if reminded or any(d.say for _, d, _ in results) else say, True
+                self._over.add(self.number(step))
                 self.did.append(f"{step.wish or step.tool}: {'done, private' if done.private else done.say or 'looked at it'}")
+                if len(steps) == 1 and not self.goal and not self.aside and step.tool not in ("tell", "ask", "work"):  # one wish, one answer
+                    if remark := humour.after(f"{step.tool} {step.want.get('do', '')}", say, self.words, done.how == runner.How.DONE and not done.asks, done.private):
+                        say = f"{say} {remark}"
                 await self.say(say, matters=done.asks or bool(re.search(r"\b(can't|couldn't|didn't|sorry|isn't|no app|not)\b", say, re.I)) or step.want.get("do") in ASKS)
+                if not self.aside:
+                    runner.told(f"{self.uid}-{self.number(step)}")
                 self._tell_brain(step, done)
                 results.append((step, done, done.note))
                 desk.save()
@@ -520,6 +547,7 @@ class Work:
                     self.at = f"looking up {step.want.get('query') or 'the weather'}"
                     found = await lookups[id(step)]
                     self.did.append(f"looked up {step.want.get('query') or 'the weather in ' + (step.want.get('city') or self.home)}")
+                    self._over.add(self.number(step))
                     results[n] = step, done, found or "(The search failed. Say that you could not look it up.)"
         finally:
             for job in lookups.values():
@@ -713,6 +741,7 @@ class Work:
             text = "The user's own text was read to them. It is private." if done.private else "\n".join(filter(None, [done.say, facts])) or ("is answered separately" if step.tool == "talk" else "done")
             answers.append({"role": "tool", "tool_call_id": number, "content": text[:6000]})
         self.messages += [{"role": "assistant", "content": "", "tool_calls": calls}, *answers]
+        self._known = len(self.did)
 
     # -- telling how it goes ------------------------------------------------------------------------
 
@@ -735,9 +764,10 @@ class Work:
 
     def kept(self) -> dict:
         return {
-            "id": self.id, "words": self.words, "goal": self.goal, "name": self.name, "status": self.status, "began": self.began, "ended": self.ended, "did": self.did[-20:], "result": self.result,
+            "id": self.id, "words": self.words, "goal": self.goal, "name": self.name, "status": self.status, "began": self.began, "ended": self.ended, "result": self.result,
             "told": self.told, "turns": self.turns[-6:], "messages": self.messages if self.goal and self.status == "running" else [],
-            "left": [s.wish for s in self.steps[len(self.did) :] if s.wish and s.tool != "talk"], "aside": self.aside, "noted": self.noted,
+            "uid": self.uid, "did": self.did[-20:], "new": self.did[self._known :],
+            "left": [[n, s.wish] for s in self.steps if (n := self.number(s)) not in self._over and s.wish and s.tool not in ("talk", "finished")], "aside": self.aside, "noted": self.noted,
         }  # fmt: skip
 
 
@@ -958,6 +988,27 @@ class Desk:
         except OSError as e:
             logger.warning(f"Could not keep the work: {e!r}")
 
+    @staticmethod
+    def _again(old: dict, home: str) -> Work:
+        work = Work(make_crew(), old["words"], [tuple(t) for t in old["turns"]], [], [], "", home, old["goal"], aside=True, name=old.get("name", ""))
+        work.did, work.result, work.began, work.ended, work.told = old["did"], old["result"], old["began"], old["ended"], old["told"]
+        work.noted = [tuple(n) for n in old.get("noted", [])]
+        return work
+
+    def finished(self) -> list[dict]:
+        """For the user's other machine: what came out of the tasks. What is still going on stays here."""
+        return [w.kept() for w in self.works[-KEPT:] if w.goal and w.status == "done" and w.result]
+
+    def take(self, works: list[dict]):
+        """Tasks that another machine finished."""
+        there = {round(w.began, 2) for w in self.works}
+        for old in works:
+            if round(old["began"], 2) not in there:
+                work = self._again(old, "")
+                work.status = "done"
+                self.add(work)
+        self.works.sort(key=lambda w: w.began)
+
     async def resume(self, now: Callable[[], Awaitable[tuple[str, list[dict]]]], home: Callable[[], str]):
         """Take up what a restart interrupted. A bigger task goes on where it was; of a message only what was left is offered."""
         try:
@@ -968,24 +1019,44 @@ class Desk:
             self.untold = kept["untold"] + self.untold
             kept = kept["works"]
         for old in kept:
-            work = Work(make_crew(), old["words"], [tuple(t) for t in old["turns"]], [], [], "", home(), old["goal"], aside=True, name=old.get("name", ""))
-            work.did, work.result, work.began, work.ended, work.told = old["did"], old["result"], old["began"], old["ended"], old["told"]
-            work.noted = [tuple(n) for n in old.get("noted", [])]
+            work = self._again(old, home())
             if old["status"] != "running":
                 work.status = old["status"]
                 self.add(work)
                 continue
             age = time.time() - old["began"]
+            left, done, unsure = [], [], []
+            for one in old["left"]:
+                number, wish = one if isinstance(one, list) else (0, one)  # an older version kept only the wish
+                how = (await runner.settle(f"{old['uid']}-{number}")).how if number and "uid" in old else runner.How.NOT_DONE
+                (done if how == runner.How.DONE else unsure if how == runner.How.CANNOT_TELL else left).append(wish)
             if old["goal"] and age < 24 * 3600:
                 work.now, work.jobs = await now()
                 work.messages = old["messages"]
+                if work.messages and (told := [*old.get("new", []), *(f"{w}: done" for w in done), *(f"{w}: begun, but nobody knows whether it worked, so look first" for w in unsure)]):
+                    work.messages.append({"role": "user", "content": "ARCON was restarted. Before that, these steps were carried out already. Do not do them again:\n- " + "\n- ".join(told)})
                 logger.info(f"Going on with a task from before the restart: {len(work.messages)} messages")
                 self.start(work)
-            elif old["left"] and age < 12 * 3600:
-                left = "; ".join(old["left"])
-                rough.book.jot(rough.Entry("left", left))
-                await skills.speak_up(f"I was restarted before I finished this: {left}. Say go on, and I'll do it.", True)
+            elif age < 12 * 3600:
+                await self._tell_cut_off(left, done, unsure)
+        for number, wish in runner.cut_off():
+            how = (await runner.settle(number)).how
+            await self._tell_cut_off(*([wish] if how == way else [] for way in (runner.How.NOT_DONE, runner.How.DONE, runner.How.CANNOT_TELL)))
         self.save()
+
+    @staticmethod
+    async def _tell_cut_off(left: list[str], done: list[str], unsure: list[str]):
+        """What a restart did to a request. Only what surely did not happen is offered again."""
+        say = []
+        if done:
+            say.append(f"I was restarted in the middle of this, but it is done: {'; '.join(done)}.")
+        if unsure:
+            say.append(f"I was restarted in the middle of this, and I can't tell whether it worked: {'; '.join(unsure)}. Please have a look.")
+        if left:
+            rough.book.jot(rough.Entry("left", "; ".join(left)))
+            say.append(f"I was restarted before I finished this: {'; '.join(left)}. Say go on, and I'll do it.")
+        if say:
+            await skills.speak_up(" ".join(say), True)
 
 
 desk = Desk()

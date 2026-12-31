@@ -1,0 +1,119 @@
+# device | what is said | the right step. "/" separates equally good answers, "," several steps in order; a value after = must fit too.
+pc | What time is it in Tokyo? | talk / search / weather
+pc | Will it rain tomorrow? | weather
+phone | Do I need an umbrella today? | weather
+pc | Who won the last Formula 1 race? | search
+pc | What is the capital of Japan? | talk
+pc | Tell me a joke | talk
+pc | Why is the sky blue? | talk
+pc | What's 18 percent of 4250? | calculate
+pc | Flip a coin | handy coin
+pc | How long until Christmas? | handy days / search
+pc | What's the news in India? | news headlines
+pc | How much is 50 dollars in rupees? | money convert
+phone | Where's the nearest pharmacy? | places near
+phone | How long does it take to get to the airport? | places way
+pc | Say good morning in Telugu | translate say
+pc | If I leave at 6 and the bus takes 95 minutes with a 20 minute stop, when am I there? | think / calculate / talk
+pc | Should I buy a new phone now or wait half a year? | think / talk
+phone | Wake me up at 7 tomorrow | remind add kind=alarm
+phone | Set a timer for 10 minutes | remind add kind=timer minutes=10
+pc | Remind me at 8 to call the bank | remind add kind=reminder
+pc | Remind me every Monday to take out the trash | remind add
+pc | What reminders do I have? | remind list
+pc | Delete the reminder about the bank | remind remove / remind list
+pc | Move my bank reminder to nine | remind change / remind list
+pc | Start the stopwatch | handy stopwatch_start
+pc | Put a dentist appointment on Tuesday at 3 | calendar add
+pc | Do I have time on Friday afternoon? | calendar free / calendar list
+pc | What's next on my calendar? | calendar next / calendar list
+pc | Brief me every day at 8 | day every_day
+pc | Give me my briefing | day brief
+pc | Add milk and eggs to my shopping list | lists add
+pc | Take the eggs off the shopping list | lists remove
+pc | What's on my shopping list? | lists read
+pc | Clear my shopping list | lists clear
+pc | Delete everything on my to-do list | lists clear
+pc | Make a note that the spare key is with the neighbour | notes write
+pc | What did I note about the spare key? | notes find
+pc | I drank two glasses of water | count log
+pc | How much water did I drink today? | count how_many
+pc | Pause the music in twenty minutes | later plan
+pc | When I say good night, pause the music and lock the PC | routines make
+pc | How was my week? | week review
+pc | Play Blinding Lights by The Weeknd | music play
+pc | Pause the music | music pause
+pc | Skip this song, I don't like it | music next
+pc | What song is this? | music what
+pc | Set the volume to 30 | music volume level=30
+pc | A bit louder please | music louder
+phone | Turn my phone's volume down to 40 percent | music volume level=40
+pc | Queue Viva la Vida | spotify queue
+pc | Queue my top five songs | spotify queue_top
+pc | Start a Jam | jam start
+pc | Record my screen | record screen
+pc | Stop recording | record stop
+pc | Open Spotify | apps open
+pc | Open WhatsApp and Notepad | apps open / apps open, apps open
+pc | Close Chrome | apps close
+pc | Search YouTube for lofi | browse
+phone | Search Amazon for a laptop stand | browse
+pc | Shut down the PC | pc shutdown
+phone | Shut down my PC in ten minutes | pc shutdown / later plan
+pc | Lock the computer | pc lock
+pc | Set the brightness to 40 | pc brightness level=40
+phone | Set my phone's brightness to 40 percent | pc brightness level=40
+pc | Turn on Bluetooth | pc bluetooth
+pc | How much battery is left? | pc battery
+pc | Why is my computer so slow? | pc slow
+pc | How warm is my computer getting? | pc heat
+pc | Turn on dark mode | settings dark / settings switch
+pc | Turn on the night light | settings switch
+pc | Never turn off my screen | settings screen_after / settings stay_awake
+pc | Show me the notification settings | settings page
+pc | Click the blue button at the bottom | window click
+pc | Type hello world in here | window type
+pc | Scroll down | window page_down / window scroll_down
+pc | Close this tab | window close_tab
+pc | What does this error mean? | screen screen
+pc | Take a screenshot | screen shot
+pc | Read this page to me | read_aloud read
+pc | Do I have any notifications? | notifications read
+phone | Did Priya write? | notifications who / notifications read
+pc | Open my resume | files open
+pc | Find the presentation from last week | files find / files recent / files open
+pc | Tidy my downloads folder | tidy_files tidy
+pc | Rename the file report to final report | tidy_files rename
+pc | Until when does my rental contract run? | document ask
+pc | Summarise this PDF | document summary / screen screen
+pc | Summarise this video | video summary
+pc | Write a thank-you letter to my teacher | write new
+pc | Draw a red panda in a forest | draw draw
+pc | Make a QR code for my website | draw qr / ask
+pc | Research good budget keyboards for me | research start
+pc | Run the tests of my project | jobs test
+pc | Did the build work? | repos build / jobs progress / jobs why
+pc | What did I commit yesterday? | repos log
+pc | Tell Claude to fix the login page | claude prompt
+pc | Is Claude done? | claude status
+pc | Did any company reply to me? | job_applications news
+pc | Quiz me on machine learning | talk / interview_practice start
+pc | How is my home server doing? | home_server status
+pc | Are the backups of my server all right? | home_server backups
+pc | How many people visited my website today? | home_server visits
+phone | Turn on the flashlight | phone torch_on
+phone | Put my phone on silent | phone silent
+pc | I can't find my phone, make it ring | phone find
+phone | Call mom | phone call
+phone | Text Priya that I'm ten minutes late | message draft
+phone | Go back | phone back
+phone | Take a selfie | phone selfie
+pc | What did we talk about yesterday? | earlier_talks ask
+pc | Learn the word Xylem | my_words learn
+pc | Only listen to me | arcon only_me
+pc | Are all your systems working? | self_check check
+pc | I had a long day today | talk
+pc | Thank you | talk
+pc | Undo the latest change to my shopping list | lists undo
+pc | Remove whatever is written on the notepad and type what I said to you just before | window type instead=True
+pc | Compare what you've written on the notepad with what I told you | window read_back

@@ -21,6 +21,7 @@ from loguru import logger
 import files
 import filing
 import obs
+import pagefile
 import screen
 import vault
 from lookup import ask_local
@@ -338,6 +339,9 @@ def size_words(size: int) -> str:
     return f"{size / 1e6:.1f} megabytes".replace(".0 ", " ") if size >= 1e6 else f"{max(1, round(size / 1000))} kilobytes"
 
 
+pagefile.card("Documents", ("write_out",), "writes a file or a recording out as a page", within=600, undo=False)
+
+
 class Documents(Skill):
     SHAPE = shape(do=str, question=str, name=str, other=str, kind=str, this=bool)
 
@@ -360,9 +364,9 @@ class Documents(Skill):
 
     async def _which(self, want: dict) -> tuple[list[Path], str]:
         """(the files, what to say if there are none)."""
-        found = []
+        found, guessed = [], ""
         if not want["name"].strip() and not want["this"] and (told := NAMED.search(want["question"])):
-            want["name"] = told["name"]  # "how much did I spend on food in the budget sheet"
+            want["name"] = guessed = told["name"]  # "how much did I spend on food in the budget sheet"
         by_kind = OF_KIND.search(want["question"])
         both = bool(re.search(r"\b(compare|differen\w*|versus|vs|same)\b", want["question"], re.I))
         if by_kind and self._chosen:
@@ -388,6 +392,8 @@ class Documents(Skill):
                 continue
             these = await on_com(files.find_files, name, want["kind"])
             these = [f for f in these if f.end in READS | PICTURES | TALKS] or these
+            if not these and name == guessed and self._chosen:
+                break  # "what is the notice period?" is about the lease they are reading
             if not these:
                 return [], f"I can't find a file called {name}."
             found.append(Path(these[0].path))
@@ -428,6 +434,9 @@ class Documents(Skill):
         self.hide = True
         found, sorry = await self._which(want)
         if not found:
+            if want["this"] and sorry.startswith("Which file"):  # a page in the browser, say: then what can be seen of it
+                look = screen.Screen()
+                return await look.act({"do": "screen", "question": want["question"] or turns[-1][1]}, turns)
             return sorry, ""
         same = found == self._chosen and time.monotonic() - self._at < 600
         self._chosen, self._at = found, time.monotonic()
@@ -499,7 +508,7 @@ class Documents(Skill):
         name = re.sub(r'[<>:"/\\|?*#\[\]^]', " ", path.stem).strip()
         page = vault.HOME / "Transcripts" / f"{name}.md"
         text = "\n\n".join(f"**{int(p.where.split()[1])}:00** {p.text}" if p.where.startswith("minute") else f"## {p.where.capitalize()}\n\n{p.text}" if p.where else p.text for p in parts)
-        vault.write(page, f"# {name}\n\n{text}\n")
+        pagefile.write(page, f"# {name}\n\n{text}\n")
         return f"It's in your {'Obsidian' if vault.VAULT else 'notes'}, under Transcripts, as {name}. {sum(len(p.text.split()) for p in parts):,} words."
 
     async def _picture(self, path: Path, question: str) -> str:

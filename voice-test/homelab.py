@@ -348,13 +348,14 @@ async def watch(here, every: float = 120):
 
 MINE = re.compile(r"\W*(?:oh |no |hey |arcon )*(?:that|it|this|the last (?:one|visit(?:or)?))(?:'s| was| is) (?:just |only )?(?:me|mine|my (?:own )?(?:phone|visit|laptop|pc|tablet|computer))\b(?:[,.!]? (?:(?:please )?(?:don't|do not) count .{2,20}|again|just now|by the way|actually|on my \w+))?", re.I)
 STATUS = re.compile(r"\b(?:how(?:'s| is| are)|status|state|check|is)\b.{0,25}\b(?:home ?server|proxmox|my server|the server|homelab|home lab)\b", re.I)
+BACKUPS = re.compile(r"(?:how|what)(?:'s| is| are| about) (?:the |my )?(?:server(?:'s)? )?back ?ups?(?: of (?:my|the) (?:home )?server)?(?: doing)?|(?:are|is) (?:the |my )?(?:server(?:'s)? )?back ?ups?(?: of (?:my|the) (?:home )?server)? (?:all right|alright|okay|ok|fine|good|up to date|working|current|done)|when was (?:the|my) last (?:server )?back ?up|(?:any|is a) back ?ups? (?:due|overdue|missing)", re.I)
 SITE_UP = re.compile(r"\bis (?:my|the) (?:website|site|portfolio)(?: still)? (?:up|online|down|working|running|okay|ok|fine|alive|live)\b", re.I)
 CALLED = re.escape(re.sub(r"^https?://(?:www\.)?|[.:/].*$", "", SITE) or "website")  # "who visited <its name>?"
 VISITS = re.compile(r"\b(?:how many|who|any(?:body|one)?|did)\b.{0,40}\b(?:visit\w*|opened|looked at|came to|viewed|been on)\b.{0,25}\b(?:website|site|portfolio|" + CALLED + r")\b|\b(?:website|site|portfolio)\b.{0,12}\b(?:visitors|visits|traffic)\b", re.I)
 
 
 class HomeServer(Skill):
-    SHAPE = shape(do=("status", "site", "visits", "mine", "not_mine", "none"), days=int, date=str, detail=str)
+    SHAPE = shape(do=("status", "backups", "site", "visits", "mine", "not_mine", "none"), days=int, date=str, detail=str)
 
     def __init__(self):
         super().__init__()
@@ -364,6 +365,8 @@ class HomeServer(Skill):
         said, empty = bare(text), {"do": "", "days": -1, "date": "", "detail": ""}
         if MINE.fullmatch(said) and time.monotonic() - max(self._visits_at, butler.told_at("visitors")) < 900:
             return empty | {"do": "mine"}
+        if BACKUPS.fullmatch(said):
+            return empty | {"do": "backups"}
         if SITE_UP.search(said):
             return empty | {"do": "site"}
         if VISITS.search(said) and len(said.split()) < 14 and not re.search(r"\b(?:month|january|february|march|april|may|june|july|august|september|october|november|december|\d|and then|remind)\b", said, re.I):
@@ -383,7 +386,29 @@ class HomeServer(Skill):
         if do == "site":
             page = await site()
             return (f"Yes, it is up and answers in {page['ms']} milliseconds." + self._built(page)) if page["up"] else "No, your website is not answering." + ("" if ON_PC else " I'll tell you when it is back."), ""
+        if do == "backups":
+            return self._backups(await snapshot()), ""
         return await self._status(want), ""
+
+    @staticmethod
+    def _backups(snap: dict) -> str:
+        """The last good one with its time and size, and whether one is due."""
+        copy = snap.get("backup")
+        if not isinstance(copy, dict):
+            return "I can't see your backups from here right now. Your server's watchdog keeps count of them, and its report hasn't reached me."
+        now, last = datetime.now(), copy.get("last_success")
+        if not last:
+            return "I know of no backup that went well. Please have a look at that."
+        at = datetime.fromtimestamp(last)
+        names = [str(g.get("name") if isinstance(g, dict) else g) for g in copy.get("guests", copy.get("names", [])) or []]
+        what = f" of {joined(names[:6])}" if names else ""
+        bytes_ = next((copy[k] for k in ("size", "bytes", "total_bytes") if isinstance(copy.get(k), (int, float))), 0)
+        size = f", {bytes_ / 1e9:.0f} gigabytes" if bytes_ >= 1e9 else f", {bytes_ / 1e6:.0f} megabytes" if bytes_ else ""
+        text = f"The last good backup{what} was {day_words(at.date(), now)} at {clock_words(at)}{size}."
+        days, due = (time.time() - last) / 86400, copy.get("due_days", 7)
+        if copy.get("last_error") or copy.get("failed"):
+            text += " The one after that failed."
+        return text + (f" It is {int(days - due) or 1} day{'s' * (int(days - due) > 1)} overdue." if days > due else f" The next one is due by {day_words((at + timedelta(days=due)).date(), now).removeprefix('on ')}.")
 
     @staticmethod
     def _built(page: dict) -> str:

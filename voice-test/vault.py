@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 from loguru import logger
 
-STATE = Path(__file__).resolve().parent / "brain" / "state"
+STATE = Path(os.environ.get("ARCON_STATE") or Path(__file__).resolve().parent / "brain" / "state")  # ARCON_STATE: tests have their own
 
 
 def _vault() -> Path | None:
@@ -32,7 +32,7 @@ _own = os.environ.get("ARCON_NOTES_DIR")  # for tests, or another place
 VAULT = None if _own else _vault()
 HOME = Path(_own) if _own else VAULT / "ARCON" if VAULT else Path(__file__).resolve().parent.parent / "notes"
 # Pages of ARCON's own in there, which are not lists of the user's.
-NOTES, REMINDERS, ROUGH, CALENDAR, ROUTINES, COUNTS, PEOPLE = "Notes", "Reminders", "Rough book", "Calendar", "Routines", "Counts", "People"
+NOTES, REMINDERS, ROUGH, CALENDAR, ROUTINES, COUNTS, PEOPLE, COMING = "Notes", "Reminders", "Rough book", "Calendar", "Routines", "Counts", "People", "Coming days"
 
 
 def page(name: str) -> Path:

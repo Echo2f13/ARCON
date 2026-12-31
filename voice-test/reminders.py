@@ -17,8 +17,10 @@ from datetime import date, datetime, timedelta
 from loguru import logger
 from pipecat.services.openclaw.client import OpenClawError, OpenClawGatewayClient
 
+import clock
 import elsewhere
 import reminder_words
+import runner
 import skills
 from calc import digits
 from lookup import CLOUD, ask_cloud, ask_local
@@ -274,6 +276,14 @@ def fields(text: str) -> dict:
 
 
 
+class StillThere(Exception):
+    """A reminder that was deleted and is there all the same."""
+
+
+class NotKept(Exception):
+    """A reminder that was saved and is not there."""
+
+
 class Reminders(OpenClawGatewayClient):
     """The user's reminders in OpenClaw's scheduler.
 
@@ -334,6 +344,8 @@ class Reminders(OpenClawGatewayClient):
             if job["name"] == what and time.time() - job["createdAtMs"] / 1000 < 10:
                 await self._remove(job)
         new = await self.put(what, words[:SHOWN] if schedule["kind"] != "at" else "once", schedule)
+        if not any(j["id"] == new for j in await self._jobs()):
+            raise NotKept(what)
         self._talked = [new], time.monotonic()
         if not what.endswith("timer"):  # asked for again a day later: they want to hear it once
             waiting = await self.waiting()
@@ -392,6 +404,10 @@ class Reminders(OpenClawGatewayClient):
         except OpenClawError as e:
             if "not found" not in str(e):  # it may just have been spoken and removed
                 raise
+        if any(j["id"] == job["id"] for j in await self._jobs()):  # asking is not enough: a deleted one that still rings is worse than a "no"
+            await self._request("cron.remove", {"id": job["id"]})
+            if any(j["id"] == job["id"] for j in await self._jobs()):
+                raise StillThere(job["name"])
         self.page.changed()
 
     async def cancel(self, job: dict):
@@ -610,11 +626,24 @@ class Reminders(OpenClawGatewayClient):
             raise ValueError(f"Which one do you mean: {'; or '.join(self._line(j, datetime.now())[:-1] for j in near[:4])}?")
         return chosen
 
-    async def act(self, want: dict, jobs: list[dict]) -> str:
-        """Do one step about reminders, alarms and timers. jobs: the list that the numbers in it are about."""
+    async def act(self, want: dict, jobs: list[dict]) -> runner.Result | str:
+        """Do one step about reminders, alarms and timers. jobs: the list that the numbers in it are about. What it says was looked at."""
+        try:
+            return await self._act(want, jobs)
+        except StillThere as e:
+            return runner.Result(f"I couldn't delete {'the' if str(e).endswith('timer') else 'the reminder'} {e}. It is still there.", how=runner.How.NOT_DONE)
+        except NotKept:
+            return runner.Result("I couldn't save that. The scheduler didn't keep it.", how=runner.How.NOT_DONE)
+
+    async def _act(self, want: dict, jobs: list[dict]) -> str:
         self._ask = None
         now, do = datetime.now(), want["do"]
         chosen = [jobs[n - 1] for n in dict.fromkeys(want.get("which", [])) if isinstance(n, int) and 0 < n <= len(jobs)]
+        if do in ("list", "remove", "change") and not chosen and (want.get("kind") == "alarm" or clock.ABOUT.search(want.get("heard", ""))):
+            if (clock.kept(now) or not jobs) and not any(clock.ABOUT.search(j["name"]) for j in jobs):  # one from before alarms went to the phone is still ours
+                if do == "list":
+                    return clock.told(now)
+                return await clock.show("Your alarms are in your phone's Clock app, and only you can change or delete them there.")
         if do == "list":
             return self._tell(want, chosen, jobs, now)
         if do == "remove" and want.get("newest") and jobs:  # "undo the last thing", which was a reminder
@@ -653,14 +682,33 @@ class Reminders(OpenClawGatewayClient):
             what = "to wake up"
         if kind == "reminder" and not what:
             raise ValueError("What should I remind you about?")
+        if kind != "timer" and (question := clock.which_day(want.get("heard", ""), now)):
+            raise ValueError(question)
         schedule, words = self._scheduled(want, now)
+        if kind == "alarm":
+            moment = datetime.fromisoformat(schedule["at"]).astimezone().replace(tzinfo=None) if schedule["kind"] == "at" else None
+            if moment and moment - now >= timedelta(1):  # the Clock app knows a time of day, not a date
+                raise ValueError("Your phone's Clock app can only take an alarm for the next 24 hours, or one that repeats. Shall I make it a reminder instead?")
+            if moment:
+                if moment.second:
+                    moment = (moment + timedelta(minutes=1)).replace(second=0, microsecond=0)
+                with suppress(clock.OldApp):
+                    return await clock.put(moment, [], what, aloud(words, now))
+            elif schedule["kind"] == "cron" and re.fullmatch(r"\d+ \d+ \* \* \S+", schedule["expr"]) and not want.get("until") and not want.get("skip"):
+                minute, hour, _, _, week = schedule["expr"].split()
+                days = list(DAYS) if week == "*" else [DAYS[(n - 1) % 7] for n in weekdays_in(week)]
+                following = next_run(schedule["expr"], now)
+                with suppress(clock.OldApp):
+                    return await clock.put(following.replace(tzinfo=None), days, what, aloud(words, now))
+            else:
+                raise ValueError("Your phone's Clock app can't repeat an alarm like that. It can do every day, or certain days of the week.")
         if kind == "timer":
             minutes = float(want.get("minutes") or 0)
             length = re.sub(r"s\b", "", length_words(round(minutes * 60))) if minutes else ""
             name = re.sub(r"^(?:to|about|for|the|an?) |\W*\btimer$|^timer\W*", "", want.get("what", "").strip(" ."), flags=re.I).lower()
             what = " ".join(filter(None, (name or length, "timer")))
             await self._add(what, schedule, words)
-            return f"{name} timer set for {length_words(round(minutes * 60))}.".strip().capitalize() if minutes else f"Timer set, it ends {words}."
+            return (f"{name} timer set for {length_words(round(minutes * 60))}.".strip().capitalize() if minutes else f"Timer set, it ends {words}.") + clock.with_me("timer")
         await self._add(what, schedule, words)
         if kind == "alarm" and what == "to wake up":
             return f"Alarm set, {aloud(words, now)}."

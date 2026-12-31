@@ -24,11 +24,12 @@ from loguru import logger
 
 import apps
 import skills
+import vault
 from skills import REQUEST, Skill, Turns, bare, on_com, shape
 
 user32 = ctypes.WinDLL("user32")
 HOME = Path(os.environ.get("ARCON_OBS_DIR") or Path(os.environ.get("APPDATA", ".")) / "obs-studio")
-STATE = Path(__file__).parent / "brain" / "state" / "obs.json"
+STATE = vault.STATE / "obs.json"
 OURS = "ARCON"  # the name of the copied scenes
 PATIENCE = 25  # seconds for OBS to start and record
 
@@ -438,21 +439,21 @@ Examples:
             while not ((now := await asyncio.to_thread(log))[0] and now[1] != before):
                 if time.monotonic() > end:
                     await asyncio.to_thread(show)
-                    await skills.speak_up("OBS did not start recording. Its window is open now, please look what it says.")
+                    await skills.speak_up("OBS did not start recording. Its window is open now, please look what it says.", must=True)
                     return
                 await asyncio.sleep(0.3)
             self._since, file = time.monotonic(), Path(now[1])
             logger.info(f"OBS: records {kind} to {file.name}")
-            await skills.speak_up("Recording now. Say Arcon, stop recording, when you are done." if kind == "voice" else "Recording now.")
+            await skills.speak_up("Recording now. Say Arcon, stop recording, when you are done." if kind == "voice" else "Recording now.", must=True)
             while (await asyncio.to_thread(log))[0] and await asyncio.to_thread(running):
                 await asyncio.sleep(0.5 if self._stopping else 2)
             self._saved = await self._finish(kind, file)
             if not self._stopping:
-                await skills.speak_up(self._saved)
+                await skills.speak_up(self._saved, must=True)
         except Exception as e:
             logger.warning(f"OBS: {e!r}")
             self._saved = "Something went wrong with the recording. The file should still be in your Videos folder."
-            await skills.speak_up(self._saved)
+            await skills.speak_up(self._saved, must=True)
         finally:
             self._since = 0.0
 

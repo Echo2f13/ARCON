@@ -25,8 +25,12 @@ ARCON keeps this page up to date, and you can change it too:
 """
 LINE = re.compile(r"^\s*[-*] \[(?P<done>[ xX])\] (?P<rest>.*?)(?:\s+\^r-(?P<id>[\w-]+))?\s*$")
 WHEN = re.compile(r"^(?P<day>\d{4}-\d\d-\d\d) (?P<time>\d\d?:\d\d)\s+(?P<what>.+)$")
+AGAIN = 3600  # seconds: a line the user wrote comes back when another device still had the old page, and is not a second reminder
 ASKS = "\u2753"  # the mark behind a line that ARCON did not understand
-SETTLED = 12  # seconds without a change before ARCON reads the page: the user may still be typing
+# Seconds without a change before ARCON reads the page. A tick is done at once; a line that is gone may be on its way to another
+# place on the page; and somebody may still be typing "at 1" of "at 11".
+TICKED, DELETED, TYPING = 2, 4, 8
+LOOK = 1.0  # seconds between two looks at the file
 MOST_DONE = 30
 
 
@@ -53,6 +57,7 @@ class Page:
         self._reminders = reminders  # reminders.py
         self._changed = asyncio.Event()  # ARCON changed a reminder
         self._spoken: list[str] = []  # lines for "Done"
+        self._taken: dict[str, float] = {}  # lines the user wrote that became reminders, and when
         try:
             self._known: dict[str, str] = json.loads(STATE.read_text("utf-8"))
         except (OSError, ValueError):
@@ -72,13 +77,16 @@ class Page:
         seen = 0.0
         while True:
             try:
-                async with asyncio.timeout(8):
+                async with asyncio.timeout(LOOK):
                     await self._changed.wait()
             except TimeoutError:
                 pass
             file = vault.page(vault.REMINDERS)
             at = file.stat().st_mtime if file.exists() else 0.0
-            if not self._changed.is_set() and at == seen or time.time() - at < SETTLED and at != seen:
+            if at == seen and not self._changed.is_set():
+                continue
+            if at != seen and time.time() - at < TYPING and time.time() - at < self._settled(await asyncio.to_thread(vault.read, file)):
+                await asyncio.sleep(0.3)  # without this nothing else in ARCON could go on while it waits
                 continue
             try:
                 self._changed.clear()
@@ -88,6 +96,13 @@ class Page:
                 logger.warning(f"Could not keep the reminders page: {e!r}")
                 await asyncio.sleep(20)
                 self._changed.set()
+
+    def _settled(self, text: str) -> float:
+        """How long this page has to stay as it is before it is read."""
+        lines = [m for line in text.splitlines() if (m := LINE.match(line))]
+        if any(m["done"] == " " and m["rest"].strip() and (not m["id"] or m["rest"].strip() != self._known.get(m["id"], m["rest"].strip())) and not m["rest"].rstrip().endswith(ASKS) for m in lines):
+            return TYPING
+        return DELETED if set(self._known) - {m["id"] for m in lines} else TICKED
 
     async def sync(self):
         """Do what the user changed on the page, then write it anew."""
@@ -131,7 +146,13 @@ class Page:
                 elif m["done"] == " " and rest != self._known.get(m["id"], line_of(job)) and not await self._change(job, rest):
                     unclear.append(f"- [ ] {rest.removesuffix(ASKS).strip()} {ASKS}")
             elif m["done"] == " " and rest:
-                if rest.endswith(ASKS) or not await self._reminders.from_page(rest, None):
+                self._taken = {line: at for line, at in self._taken.items() if time.time() - at < AGAIN}
+                if rest in self._taken:
+                    logger.info("An old copy of the reminders page came back; its new line is known already")
+                    continue
+                if not rest.endswith(ASKS) and await self._reminders.from_page(rest, None):
+                    self._taken[rest] = time.time()
+                else:
                     unclear.append(f"- [ ] {rest.removesuffix(ASKS).strip()} {ASKS}")
         return unclear, ticked
 

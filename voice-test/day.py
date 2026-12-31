@@ -151,9 +151,12 @@ def period(when: str, heard: str, now: datetime) -> tuple[datetime, datetime, st
 async def the_weather(city: str, day: int) -> str:
     if not city:
         return ""
-    lines = (await lookup.weather(city)).split("\n")
+    forecast = await lookup.weather(city)
+    lines, sorry = forecast.split("\n"), lookup.not_found(forecast)
     if len(lines) < day + 2:
-        return ""
+        return sorry
+    if sorry:
+        city = lines[0].partition(",")[0]
     now = re.search(r"Now: (-?\d+) degrees Celsius, feels like (-?\d+), ([^,]+)", lines[0])
     later = re.search(r": ([^,]+), high (-?\d+), low (-?\d+), chance of rain (\d+)", lines[day + 1])
     if not now or not later:
@@ -333,12 +336,12 @@ class Briefing:
                     if not event.all_day and event.start > now and (event.name, event.start) not in spoken:
                         spoken.add((event.name, event.start))
                         minutes = max(round((event.start - now).total_seconds() / 60), 1)
-                        await skills.speak_up(f"In {count(minutes, 'minute')}: {event.name}.")
+                        await skills.speak_up(f"In {count(minutes, 'minute')}: {event.name}.", must=True)
                 for event, entry in agenda.book.due(now):
                     if (event.name, event.start) not in spoken:
                         spoken.add((event.name, event.start))
                         left = length_words(max(round((event.start - now).total_seconds() / 60), 1) * 60)
-                        await skills.speak_up(f"In {left}: {event.name}{f', at {entry.place}' if entry.place else ''}.")
+                        await skills.speak_up(f"In {left}: {event.name}{f', at {entry.place}' if entry.place else ''}.", must=True)
             except Exception as e:
                 logger.warning(f"Could not look at the day: {type(e).__name__}")
                 await asyncio.sleep(120)

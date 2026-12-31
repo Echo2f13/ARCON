@@ -26,6 +26,8 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import Response, StreamingResponse
 
+import label
+
 PASS_ON = ("authorization", "content-type", "accept")
 
 app = FastAPI()
@@ -45,6 +47,10 @@ def health():
 NOTHING = b'data: {"id":"waiting","object":"chat.completion.chunk","created":0,"model":"","choices":[{"index":0,"delta":{},"finish_reason":null}]}\n\n'
 patient = {"until": 0.0, "slow": 0.0}
 BIG = os.environ.get("ARCON_CLOUD_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b").split("/")[-1]
+SPARE = os.environ.get("ARCON_CLOUD_SPARE", "nvidia/nemotron-3-ultra-550b-a55b")  # does everything the big one does, while that is away
+GONE = {404, 410, 500, 502, 504}  # it is not there at the moment; on 31 December 2026 it was "not found" from one hour to the next
+AWAY = 120  # seconds until it is looked for again
+away = {"until": 0.0}
 AGAIN = 0.7  # seconds until the second attempt
 BUSY = 16  # requests to the big model within a minute, after which things that can wait go to the smaller one
 asked = deque(maxlen=200)  # when the big model was asked
@@ -122,12 +128,37 @@ def in_a_minute() -> int:
     return sum(t > time.monotonic() - 60 for t in asked)
 
 
+def for_spare(content: bytes) -> bytes | None:
+    """The same request, whatever it is, for the model that takes over. None if it was not for the big one."""
+    try:
+        want = json.loads(content)
+    except ValueError:
+        return None
+    if not SPARE or not str(want.get("model")).endswith(BIG):
+        return None
+    return json.dumps(want | {"model": SPARE, "chat_template_kwargs": {"enable_thinking": False}}).encode()
+
+
+async def pass_on(path: str, content: bytes, headers: dict) -> httpx.Response:
+    return await http.send(http.build_request("POST", f"/v1/{path}", content=content, headers=headers), stream=True)
+
+
 async def send(path: str, content: bytes, headers: dict) -> httpx.Response:
     if BIG.encode() in content[:300] or BIG.encode() in content[-300:]:
         asked.append(time.monotonic())
         if time.monotonic() < refused["until"]:
             return httpx.Response(429, request=httpx.Request("POST", "http://test"), stream=httpx.ByteStream(b"refused, for a test"))
-    return await http.send(http.build_request("POST", f"/v1/{path}", content=content, headers=headers), stream=True)
+        spare = for_spare(content)
+        if spare and time.monotonic() < away["until"]:
+            return await pass_on(path, spare, headers)
+        answer = await pass_on(path, content, headers)
+        if not spare or answer.status_code not in GONE:
+            return answer
+        await answer.aclose()
+        away["until"] = time.monotonic() + AWAY
+        print(f"{datetime.now():%H:%M:%S} {answer.status_code}: the big model is away, so {SPARE.split('/')[-1]} takes over", flush=True)
+        return await pass_on(path, spare, headers)
+    return await pass_on(path, content, headers)
 
 
 async def answered(path: str, content: bytes, headers: dict, later: bool) -> httpx.Response:
@@ -246,7 +277,7 @@ async def patiently(path: str, content: bytes, headers: dict):
     """The answer, with something to read in every silence. A cloud that fails is asked again until the time is over."""
     start, whole = time.monotonic(), True  # whole: not in the middle of a message
     while time.monotonic() < patient["until"]:
-        sending = asyncio.ensure_future(http.send(http.build_request("POST", f"/v1/{path}", content=content, headers=headers), stream=True))
+        sending = asyncio.ensure_future(send(path, content, headers))
         answer = None
         try:
             while not (await asyncio.wait([sending], timeout=1.5))[0] or time.monotonic() - start < patient["slow"]:
@@ -285,7 +316,19 @@ async def relay(path: str, request: Request):
     start = time.monotonic()
     headers = {k: v for k, v in request.headers.items() if k in PASS_ON}
     headers["accept-encoding"] = "identity"
-    content = with_tone(await request.body())
+    content = await request.body()
+    try:  # nothing private goes through here, whoever sent it
+        want, cut = label.through_the_door(json.loads(content))
+        if cut:
+            print(f"{datetime.now():%H:%M:%S} cut out {cut} private parts", flush=True)
+            content = json.dumps(want).encode()
+    except label.Refused as e:
+        print(f"{datetime.now():%H:%M:%S} refused: {e} stays at home", flush=True)
+        return Response("Private data does not go to the cloud", 403)
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"{datetime.now():%H:%M:%S} refused: it could not be looked through ({type(e).__name__})", flush=True)
+        return Response("This could not be looked through", 400)
+    content = with_tone(content)
     if start < patient["until"] and b'"stream":true' in content.replace(b'": ', b'":'):
         return StreamingResponse(patiently(path, content, headers), media_type="text/event-stream")
     if "x-later" not in request.headers and (other := for_talking(content)):

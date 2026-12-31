@@ -28,7 +28,7 @@ LIBS = TOOLS / "libs-dex"
 KEY = PHONE / "key.p12"  # updates must be signed with the same key: keep it. Its password only satisfies the tool.
 PASS = "arcon-phone"
 # Made for Android 9 in its own words: Android lets only such apps switch Wi-Fi and Bluetooth themselves (Switches.java).
-MIN, TARGET, VERSION = "31", "28", 14
+MIN, TARGET, VERSION = "31", "28", 15
 
 # "Hey ARCON" the way the model hears it, from many voices: "he harkon", "hey argan", and with an o as many Indian voices say it,
 # "hey or gan". ":2.0" helps the name along, "#0.15" is how sure it has to be. Compared on 176 sounds (27 December 2026): of

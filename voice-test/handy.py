@@ -8,6 +8,7 @@ from datetime import date, datetime
 
 from loguru import logger
 
+import clock
 import vault
 from reminders import day_words, length_words
 from skills import Skill, Turns, shape
@@ -115,7 +116,7 @@ class Handy(Skill):
                 _keep(watch | {"since": now})
                 return f"It goes on from {exactly(passed)}."
             _keep({"since": now, "before": 0, "laps": []})
-            return "The stopwatch is running."
+            return "The stopwatch is running." + clock.with_me("stopwatch")
         if not watch:
             return "No stopwatch is running."
         if do == "stopwatch_lap" and watch.get("since"):

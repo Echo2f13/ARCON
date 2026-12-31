@@ -15,6 +15,7 @@ import httpx
 from loguru import logger
 
 import lookup
+import pagefile
 import vault
 from reminders import clock_words, day_words, length_words
 from skills import Skill, Turns, shape
@@ -172,6 +173,9 @@ def takes(seconds: float) -> str:
     return length_words(max(round(seconds / 300) * 300 if seconds > 1800 else round(seconds / 60) * 60, 60))
 
 
+pagefile.card("Places", ("save",), "remembers where a place of theirs is", undo=False)
+
+
 class Places(Skill):
     SHAPE = shape(do=str, what=str, place=str, start=str, how=str, by=str)
 
@@ -253,5 +257,5 @@ class Places(Skill):
         if not (place := await find(want["place"])):
             return f"I can't find {want['place']} on the map. Tell me a street or a well known place close by."
         places = kept() | {name: place | {"own": name}}
-        await asyncio.to_thread(STATE.write_text, json.dumps(places, ensure_ascii=False), "utf-8")
+        await asyncio.to_thread(pagefile.write, STATE, json.dumps(places, ensure_ascii=False))
         return f"Okay, {'your home' if name == 'home' else name} is at {place['name']}{', ' + place['text'] if place['text'] and place['text'] != place['name'] else ''}."

@@ -25,7 +25,12 @@ from loguru import logger
 
 from skills import Skill, Turns, bare
 
-STATE = Path(__file__).resolve().parent / "brain" / "state" / "voice.json"
+STATE = Path(os.environ.get("ARCON_VOICE_FILE") or Path(__file__).resolve().parent / "brain" / "state" / "voice.json")
+BEFORE = STATE.with_name("voice-before.json")  # the last one, in case the new one is worse
+BACKUP = STATE.with_name("voice-backup.json")  # the same once more, in case the file breaks
+MOST = 12  # samples of the voice: tired, loud, from across the room, over the phone
+# A sample is added by itself only if it surely is the user, says enough, and sounds different from what is there.
+SURE, LONG, NEW = 0.52, 2.5, 0.85
 MODEL = Path.home() / ".cache" / "arcon" / "voiceprint-resnet34.onnx"
 SOURCE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx"
 SHA256 = "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b"
@@ -99,6 +104,17 @@ def load():
         _session = onnxruntime.InferenceSession(str(MODEL), options, providers=["CPUExecutionProvider"])
 
 
+CLOSER = 0.02  # two samples fit a stranger by chance a little better than the whole voice does; measured in tests/voices.py
+
+
+def different(voices: list[np.ndarray], most: int) -> list[np.ndarray]:
+    """So many of them, as unlike each other as possible."""
+    chosen = voices[:1]
+    while len(chosen) < min(most, len(voices)):
+        chosen.append(min((v for v in voices if not any(v is c for c in chosen)), key=lambda v: max(float(v @ c) for c in chosen)))
+    return chosen
+
+
 @dataclass(frozen=True)
 class Heard:
     voice: np.ndarray
@@ -135,12 +151,27 @@ class Voice:
     def __init__(self):
         self.only = False  # answer nobody else
         self._mean: np.ndarray | None = None
+        self._samples: list[np.ndarray] = []
+        self._own = 0  # the first so many samples are from when they taught it their voice; they always stay
+        self._added = ""  # the day on which the last one was added
         self.shift = 0.0
-        try:
-            kept = json.loads(STATE.read_text("utf-8"))
-            self._mean, self.shift, self.only = np.array(kept["voice"], np.float32), kept["shift"], kept["only"]
-        except (OSError, ValueError, KeyError):
-            pass
+        for file in (STATE, BACKUP):
+            try:
+                self._use(json.loads(file.read_text("utf-8")))
+                if file == BACKUP:
+                    logger.warning("The file with the user's voice was broken or gone, so the copy of it is used")
+                    self.keep()
+                return
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+
+    def _use(self, kept: dict):
+        mean = np.array(kept["voice"], np.float32)
+        samples = [np.array(s, np.float32) for s in kept.get("samples", [])]
+        if any(v.shape != (256,) or not 0.9 < float(np.linalg.norm(v)) < 1.1 for v in (mean, *samples)):
+            raise ValueError("this is no voice")
+        self._mean, self.shift, self.only = mean, float(kept["shift"]), bool(kept["only"])
+        self._samples, self._own, self._added = samples, int(kept.get("own", len(samples))), str(kept.get("added", ""))
 
     @property
     def known(self) -> bool:
@@ -160,27 +191,82 @@ class Voice:
         if np.median(fits) < 0.4:
             return False
         # In tests with 15 people examples fitted by 0.73. Somebody whose do less gets a lower limit.
+        if STATE.exists():
+            os.replace(STATE, BEFORE)
         self._mean, self.shift = mean, float(np.clip((np.median(fits) - 0.73) / 2, -0.08, 0))
+        self._samples = different(list(voices), MOST - 4)  # four places are left for other days
+        self._own, self._added = len(self._samples), ""
         self.keep()
         return True
+
+    def add(self, heard: "Heard", today: str) -> bool:
+        """Another sample of the user's voice, from a talk in which it surely was theirs. At most one a day, so one odd evening changes little."""
+        if not self.known or heard.seconds < LONG or self._added == today:
+            return False
+        # Compared with what they taught it themselves, never with samples added later, or it could wander off to somebody else.
+        taught = [self._mean, *self._samples[: self._own]]
+        if float(heard.voice @ self._mean) < SURE + self.shift / 2 or max(float(heard.voice @ s) for s in (*taught, *self._samples)) > NEW:
+            return False
+        self._samples.append(heard.voice.astype(np.float32))
+        if len(self._samples) > MOST:
+            self._samples.pop(self._own)  # the oldest of those added later
+        self._added = today
+        self.keep()
+        logger.info(f"Added a sample of the user's voice, now {len(self._samples)}")
+        return True
+
+    def alike(self, heard: "Heard") -> float:
+        """How much it sounds like the user: like the voice as a whole, or like the closest two samples of it."""
+        whole = float(heard.voice @ self._mean)
+        if len(self._samples) < 2:
+            return whole
+        nearest = sorted((float(heard.voice @ s) for s in self._samples), reverse=True)[:2]
+        return max(whole, sum(nearest) / 2 - CLOSER)
 
     def set_only(self, only: bool):
         self.only = only
         self.keep()
 
     def forget(self):
-        self._mean, self.only = None, False
-        STATE.unlink(missing_ok=True)
+        self._mean, self.only, self._samples, self._own = None, False, [], 0
+        for file in (STATE, BEFORE, BACKUP):
+            file.unlink(missing_ok=True)
+
+    def kept(self) -> dict | None:
+        """For the user's other machine."""
+        if not self.known:
+            return None
+        numbers = lambda v: [round(float(x), 5) for x in v]  # noqa: E731
+        return {"voice": numbers(self._mean), "shift": round(self.shift, 6), "only": self.only, "samples": [numbers(s) for s in self._samples], "own": self._own, "added": self._added}
+
+    def mark(self) -> str:
+        """Tells two voices apart without sending them."""
+        return hashlib.sha256(json.dumps(self.kept()).encode()).hexdigest()[:16]
+
+    def take_over(self, kept: dict):
+        """The voice as the user's other machine learned it. The one from before stays next to it."""
+        old = STATE.read_bytes() if STATE.exists() else b""
+        if "samples" not in kept and self.known and np.allclose(kept["voice"], self._mean, atol=1e-4):  # from an older ARCON
+            if self.only != bool(kept["only"]):
+                self.set_only(bool(kept["only"]))
+            return
+        self._use(kept)
+        if old:
+            BEFORE.write_bytes(old)
+        self.keep()
 
     def keep(self):
-        STATE.write_text(json.dumps({"voice": [round(float(x), 5) for x in self._mean], "shift": self.shift, "only": self.only}), "utf-8")
+        for file in (STATE, BACKUP):
+            new = file.with_suffix(".new")
+            new.write_text(json.dumps(self.kept()), "utf-8")
+            os.replace(new, file)
 
     def fits(self, heard: "Heard", lately: bool = False) -> bool:
         """Whether this is the user. The less was said, the less alike it has to be.
 
         lately: they talked a moment ago, so a word or two is probably theirs too.
         """
-        alike = float(heard.voice @ self._mean)
+        alike = self.alike(heard)
         limit = 0.37 if heard.seconds >= 1.5 else 0.32 if heard.seconds >= 1.0 else 0.26
         if heard.seconds < 0.6:
             limit = 0.14 if lately else 0.22
@@ -192,6 +278,8 @@ class Voice:
 def warm():
     """Load the model at the start if it will be needed."""
     if MODEL.exists() and STATE.exists():
+        if voice.known and not BACKUP.exists():
+            voice.keep()
         load()
         voice_of(np.random.default_rng(0).normal(0, 0.1, RATE).astype(np.float32))
 
@@ -263,6 +351,9 @@ class Voices(Skill):
 
     async def _do(self, want: dict, turns: Turns) -> tuple[str, str]:
         do = want["do"]
+        if do == "only" and not voice.known and not want.get("yes"):  # it never begins to learn by itself
+            self.question = want
+            return "I don't know your voice yet. Shall I learn it now? You would talk to me for a little while.", ""
         if do == "learn" or do == "only" and not voice.known:
             self._then_only = do == "only"
             try:

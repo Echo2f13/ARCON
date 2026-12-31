@@ -52,13 +52,24 @@ def ears():
         return _model
 
 
+def in_use() -> bool:
+    return _model is not None and time.monotonic() - _used < 120
+
+
+def put_away():
+    """The card is needed for something else."""
+    global _model
+    with _lock:
+        _model = None
+
+
 def _rest():
     """Give the memory back when nobody has needed it for a while."""
     global _model
     while True:
         time.sleep(20)
         with _lock:
-            if time.monotonic() - _used > KEEP:
+            if _model is None or time.monotonic() - _used > KEEP:
                 _model = None
                 logger.info("Ears for other languages are put away")
                 return

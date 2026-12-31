@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 
 from loguru import logger
 
+import pagefile
 import rough
 import skills
 import vault
@@ -80,7 +81,7 @@ class Book:
         return [r for r in found if r.steps]
 
     def write(self, routines: list[Routine]):
-        vault.write(vault.page(vault.ROUTINES), "\n".join([TITLE, *(r.text() + "\n" for r in routines)]))
+        pagefile.write(vault.page(vault.ROUTINES), "\n".join([TITLE, *(r.text() + "\n" for r in routines)]))
 
     def find(self, name: str) -> Routine | None:
         wanted = re.sub(r"\b(my|the|routine)\b", "", key(name)).split()
@@ -101,6 +102,9 @@ class Book:
 
 
 book = Book()
+
+
+pagefile.card("Routines", ("make", "change", "delete", "add_steps", "remove_steps"), "does several things at a word or at a time")
 
 
 class Routines(Skill):

@@ -11,6 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 
+import label
+import runner
 from followup import ASKS_BACK, NOT_THAT
 from lookup import ask_local
 from verdict import last_question, last_request, once_more, verdict
@@ -52,8 +54,10 @@ def _start_com():
 _com = ThreadPoolExecutor(1, "windows", _start_com)
 
 
-async def speak_up(text: str, gentle: bool = False, private: bool = False) -> bool:
-    """Say something nobody asked for just now, like "the build is done". server.py puts its own here.
+async def speak_up(text: str, gentle: bool = False, private: bool = False, must: bool = False) -> bool:
+    """Say something nobody asked for just now, like "the build is done". butler.py does it.
+
+    must: they wait for it at this very moment, so it does not wait for a game or the night to be over.
 
     private: what is in it stays on the user's machines."""
     return False
@@ -162,6 +166,14 @@ class Skill:
         """Do it: (what to say, a note for the brain)."""
         raise NotImplementedError
 
+    async def _run(self, want: dict, turns: Turns) -> runner.Result:
+        """_do, on the path that everything goes through."""
+        name = want.get("ability", "Music") if type(self).__name__ == "Phone" else type(self).__name__
+        came = await runner.run(type(self).__name__, f"{name} {want.get('do', '')}" if type(self).__name__ == "Phone" else str(want.get("do", "")), lambda: self._do(want, turns), lambda: self.asked)
+        if came.say and label.of_answer(type(self).__name__, str(want.get("do", ""))):
+            self.hide = True  # also if the feature forgot it
+        return came
+
     def split(self, text: str) -> dict | None:
         """A plain request joined to another one, like "pause it and tell me the time"."""
         if CONDITION.match(bare(text)):
@@ -181,7 +193,7 @@ class Skill:
         self.question = None
         empty = {name: [] if kind.get("type") == "array" else {"integer": -1, "boolean": False, "number": 0}.get(kind.get("type"), "") for name, kind in self.SHAPE.get("properties", {}).items()}
         self._last, self._last_say = ("", None), ""
-        return await self._do(empty | want, turns)
+        return await self._run(empty | want, turns)
 
     async def handle(self, turns: Turns, sure: bool = False) -> tuple[str, str, str]:
         """(what to say, what is left to answer, a note for the brain). ("", the message, "") if it is not for us."""
@@ -222,7 +234,7 @@ class Skill:
 
     async def _out(self, want: dict, turns: Turns, rest: str) -> tuple[str, str, str]:
         self.did = str(want.get("do") or "")
-        say, note = await self._do(want, turns)
+        say, note = await self._run(want, turns)
         if note and not say:
             return "", turns[-1][1], note  # facts for the brain, which answers in its own words
         return say, rest, note

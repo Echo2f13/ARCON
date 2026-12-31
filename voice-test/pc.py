@@ -15,6 +15,8 @@ from pathlib import Path
 import psutil
 from loguru import logger
 
+import clicking
+import runner
 import skills
 from apps import BROWSERS, program
 from elsewhere import ON_PC
@@ -408,6 +410,28 @@ RADIO = re.compile(
 )
 
 
+async def _as_said(change: dict) -> bool | None:
+    kind = change["key"]
+    now = await skills.on_com(get_brightness) if kind == "brightness" else clicking.locked() if kind == "lock" else await radio(kind)
+    near = lambda a: a is not None and now is not None and (abs(now - a) <= 3 if kind == "brightness" else now == a)  # noqa: E731
+    return True if near(change["now"]) else False if near(change["was"]) else None
+
+
+async def _as_before(change: dict) -> bool:
+    if await _as_said(change) is not True:
+        return False
+    if change["key"] == "brightness":
+        await skills.on_com(set_brightness, change["was"])
+    else:
+        await radio(change["key"], change["was"])
+    return await _as_said(change | {"now": change["was"], "was": None}) is True
+
+
+runner.card(ability="Computer", does=("brightness", "brighter", "dimmer", "bluetooth", "wifi"), can="sets brightness, Wi-Fi and Bluetooth", limits="only the built-in screen", where="pc", risk="undo", within=20, look=_as_said, undo=_as_before, check=True, failed="I tried, but Windows left it as it was.")
+runner.card(ability="Computer", does=("lock",), can="locks the PC", limits="cannot unlock it", where="pc", risk="final", within=10, look=_as_said, check=True, failed="I tried, but the PC isn't locked.")
+runner.UNSEEN |= {f"Computer {do}": "the PC is gone afterwards; it asks first and says when" for do in ("sleep", "restart", "shutdown")}
+
+
 class Computer(Skill):
     WORDS = re.compile(
         r"\b(battery|charging|plug(ged)? in|sluggish|lagg(y|ing)|ram|cpu|processor|gpu|graphics card|vram|storage|(disk|free|drive) space|space left"
@@ -504,6 +528,7 @@ Examples:
         if do in ("bluetooth", "wifi"):
             return await self._radio(do, want.get("on") or "ask", want)
         if do == "lock":
+            runner.about_to("lock", clicking.locked(), True)
             lock()
             return "Locked."
         if do == "cancel":
@@ -531,6 +556,7 @@ Examples:
         level = want["level"] if want["do"] == "brightness" else now + (20 if want["do"] == "brighter" else -20)
         level = min(max(level, 5), 100)  # at 0 some screens go black
         skills.before(f"the brightness was {now}")
+        runner.about_to("brightness", now, level)
         set_brightness(level)
         return f"Brightness at {level} percent."
 
@@ -539,6 +565,8 @@ Examples:
         if kind == "wifi" and on == "off" and want.get("far") and not want.get("yes"):
             self.question = want
             return "Then I can't reach your PC any more until somebody switches it on there. Shall I?"
+        if on != "ask" and (was := await radio(kind)) is not None:
+            runner.about_to(kind, was, on == "on")
         state = await radio(kind, None if on == "ask" else on == "on")
         if state is None:
             return f"This PC has no {name}."

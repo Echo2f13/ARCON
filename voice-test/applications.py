@@ -18,6 +18,7 @@ from loguru import logger
 
 import butler
 import mailroom
+import pagefile
 import vault
 from lookup import ask_local
 from mailroom import Mail
@@ -134,7 +135,7 @@ def save(those: list[Record], happened: str = "", at: datetime | None = None):
             text = text.rstrip() + "\n" + HISTORY
         top, _, rest = text.partition("## What happened")
         text = f"{top}## What happened{rest.rstrip()}\n{'' if rest.strip() else chr(10)}- {at or datetime.now():%Y-%m-%d %H:%M} {happened}\n"
-    vault.write(vault.page(PAGE), text)
+    pagefile.write(vault.page(PAGE), text)
 
 
 def note_applied(one: Applied):
@@ -145,7 +146,7 @@ def note_applied(one: Applied):
     lines = text.rstrip("\n").split("\n")
     last = max((n for n, x in enumerate(lines) if x.startswith("|")), default=len(lines) - 1)
     lines.insert(last + 1, line)
-    vault.write(page, "\n".join(lines) + "\n")
+    pagefile.write(page, "\n".join(lines) + "\n")
 
 
 # -- which company ---------------------------------------------------------------------------------
@@ -644,6 +645,10 @@ def for_the_day(day: date | None = None) -> str:
 # -- requests --------------------------------------------------------------------------------------
 
 
+pagefile.card("Applications", ("applied", "change"), "keeps track of the user's job applications")
+pagefile.card("Applications", ("follow_up",), "writes a note to a company", "never sends it", within=90, undo=False)
+
+
 class Applications(Skill):
     SHAPE = shape(do=str, company=str, role=str, place=str, via=str, stage=str, when=str, days=int, note=str)
     NEWS = re.compile(r"(?:(?:is there |are there |do i have |got )?any(?:thing)? (?:new|news|updates?|repl(?:y|ies)|answers?|responses?)|what(?:'s| is) (?:the )?(?:new|news|latest|status|progress)) (?:from|on|about|with|of|for) (?:my |the )?(?:job )?(?:applications?|companies|jobs?)|(?:has|did) any(?: ?one| ?body| compan(?:y|ies))?(?: of them)? (?:repl(?:y|ied)|answer(?:ed)?|respond(?:ed)?|write|written)(?: (?:back|to me))*", re.I)
@@ -808,7 +813,7 @@ class Applications(Skill):
         facts = f"Company: {name.split(' (')[0]}\nJob: {re.sub(r'[(].*?[)]', '', sent[-1].role).strip() if sent else 'the job they applied for'}\nApplied on: {sent[-1].on if sent and sent[-1].on else 'some weeks ago'}\nToday: {date.today()}" + (f"\nThe user also wants: {want['note']}" if want["note"] else "")
         text = (await ask_local([{"role": "system", "content": FOLLOW_UP}, {"role": "user", "content": facts}], 40, 260, None)).strip()
         page = vault.HOME / "Writing" / f"Note to {re.sub(r'[^A-Za-z0-9 &-]', '', name.split(' (')[0]).strip()}.md"
-        vault.write(page, text + "\n")
+        pagefile.write(page, text + "\n")
         body = " ".join(line for line in text.splitlines() if line.strip() and not line.lower().startswith("subject"))
         return f"Here it is: {body} It's saved in your notes under Writing; I haven't sent anything."
 

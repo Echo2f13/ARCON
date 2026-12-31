@@ -76,3 +76,33 @@ async def watch(talking: Callable[[], bool], every: float = 30):
                 return
         except Exception as e:
             logger.warning(f"Could not look at the memory: {e!r}")
+
+
+def parts() -> dict[str, int]:
+    """MB of real memory for each of ARCON's programs on this machine, to see which one grows."""
+    names = {"server.py": "voice", "relay.py": "relay", "openclaw": "brain", "spotify": "spotify", "obsidian": "obsidian", "librespot": "spotify", "Xvfb": "screen", "Xvnc": "screen"}
+    found: dict[str, int] = {}
+    for folder in os.listdir("/proc"):
+        if not folder.isdigit():
+            continue
+        try:
+            with open(f"/proc/{folder}/cmdline", "rb") as file:
+                command = file.read(400).decode(errors="ignore").lower()
+            with open(f"/proc/{folder}/smaps_rollup") as file:
+                size = next(int(line.split()[1]) for line in file if line.startswith("Pss:")) // 1024
+        except (OSError, StopIteration):
+            continue  # it has ended, or belongs to somebody else
+        name = next((part for word, part in names.items() if word.lower() in command), "other")
+        found[name] = found.get(name, 0) + size
+    return dict(sorted(found.items(), key=lambda x: -x[1]))
+
+
+async def measure(every: float = 1800):
+    """On the server: twice an hour, what each part uses."""
+    while sys.platform != "win32":
+        try:
+            found = await asyncio.to_thread(parts)
+            logger.info(f"Memory: {sum(found.values())} MB, of it " + ", ".join(f"{name} {size}" for name, size in found.items()))
+        except Exception as e:
+            logger.warning(f"Could not measure the memory: {e!r}")
+        await asyncio.sleep(every)

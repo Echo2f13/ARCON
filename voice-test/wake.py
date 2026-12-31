@@ -25,9 +25,10 @@ from loguru import logger
 from sounds import closest
 
 import music
+import vault
 from skills import REQUEST, Skill, Turns, bare, on_com
 
-STATE = Path(__file__).resolve().parent / "brain" / "state" / "attention.json"
+STATE = vault.STATE / "attention.json"
 FOLLOW = 25.0  # seconds after an answer in which the name is not needed
 # How Whisper writes the name. "Argon" and "icon" are not here: people do say those.
 NAME = r"(?:ar[ck]h?[aeio]ns?|arc on|ar con|r[- ]?con|our con(?= ?[,.!?]|$))"
